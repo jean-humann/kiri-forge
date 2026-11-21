@@ -1,0 +1,76 @@
+[package]
+name = "kiri-forge"
+description = "Kiri Forge: one build engine for everything Kiri runs — Dockerfiles today, WebAssembly next"
+# The same version as the Kiri workspace that uses it: not a release
+# number (a release of this library is its git tag).
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/libracoder/kiri-forge"
+publish = false
+
+[dependencies]
+# sha256 for cache keys, layer digests and content hashes of context files;
+# the same sha2 the engine already uses.
+sha2 = "0.11"
+# The default root view of a stage (ports::view) unpacks layer tars; the
+# same crate the tests already write and read layers with.
+tar = { version = "0.4", default-features = false }
+# Base image configs arrive as JSON; the converter reads them like Go's
+# encoding/json does (the image config it writes is printed by hand).
+serde_json = "1"
+# Image references and platforms are checked with the same RE2 patterns
+# BuildKit uses (distribution/reference), and COPY --exclude/--parents
+# patterns compile to Go regexps the way moby/patternmatcher does;
+# regex-lite has Go's syntax without Unicode tables.
+regex-lite = "0.1"
+# libc: context files are opened with O_NOFOLLOW | O_NONBLOCK (the daemon
+# reads as root: a symlink or fifo swapped in after the walk must not be
+# followed or block), xattrs are read, and the file actions need lchown,
+# mknod and utimensat, which std does not offer; the same libc the engine uses.
+libc = "0.2"
+# flate2 and ruzstd: ADD unpacks gzip and zstd archives found by content.
+flate2 = "1"
+ruzstd = "0.9"
+
+[dev-dependencies]
+# The golden vectors (builder test data, golden/) are JSON; only the tests read them.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The local test implementation of the plug-in points writes layers as tar
+# files, reads gzip layers from an OCI layout and its JSON.
+tar = "0.4"
+flate2 = "1"
+# Masking temporary folder names in error texts of the copy vectors.
+regex-lite = "0.1"
+
+[features]
+# Named kill points on the step cache's commit path for the crash tests
+# (src/fault.rs); never on in a release build.
+fault-inject = []
+
+# The lints of the Kiri workspace, so clippy reads this crate the same way
+# here as there.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# This test binary is also the planner's child process: no test harness.
+[[test]]
+name = "isolated_planning"
+harness = false
+
+# The profiles of the Kiri workspace, for builds and tests of this
+# repository on its own (a crate that depends on this one uses its own).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"

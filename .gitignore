@@ -1,0 +1,5 @@
+/target
+# The builder test data, fetched by scripts/fetch-test-data.sh (not in this repository).
+/tests/data-cache/
+# Where the builder test data repository is (tests/test-data.local.example).
+/tests/test-data.local
