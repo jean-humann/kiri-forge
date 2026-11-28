@@ -12,19 +12,29 @@ pub mod cache;
 pub mod context;
 // The code that reads what a client sends: no unwrap, expect or panic
 // outside tests (a constant pattern's compile is allowed where it is).
-#[cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#[cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 pub mod convert;
 pub mod copy;
 pub mod copyindex;
-#[cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#[cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 pub mod dockerfile;
 #[doc(hidden)]
 pub mod fault;
 pub mod fetch;
 pub mod held;
 pub mod isolate;
+pub mod layertar;
 pub mod ports;
 mod private;
+pub mod rpc;
 pub mod splice;
+pub mod standalone;
 pub mod timing;
 pub mod walksum;
+pub mod worker;

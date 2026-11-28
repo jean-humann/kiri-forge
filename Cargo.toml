@@ -1,13 +1,15 @@
 [package]
 name = "kiri-forge"
 description = "Kiri Forge: one build engine for everything Kiri runs — Dockerfiles today, WebAssembly next"
-# The same version as the Kiri workspace that uses it: not a release
-# number (a release of this library is its git tag).
-version = "0.0.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/libracoder/kiri-forge"
 publish = false
+
+[[bin]]
+name = "kiri-forge"
+path = "src/bin/kiri-forge.rs"
 
 [dependencies]
 # sha256 for cache keys, layer digests and content hashes of context files;
