@@ -23,8 +23,19 @@ behind it.
   on memory, stack and time. A hostile recipe can only fail its own build;
   the program that runs Forge goes on.
 
-Forge is a library, not a daemon. Kiri embeds it in its engine, and it is
-built to be embedded wherever builds run, CI included.
+Forge ships as a standalone executable (`kiri-forge`) with its own release
+lifecycle, and as a Rust library (`kiri_forge`) that can be embedded wherever
+builds run:
+
+- **`kiri-forge build`**: builds Dockerfiles standalone to OCI/Docker tar
+  archives or local directories (`-o type=oci|tar|local,dest=...`), or against
+  a running Kiri or Docker daemon.
+- **`kiri-forge worker`**: persistent Unix-socket + `SCM_RIGHTS` build worker
+  used by Kiri's engine (`kiri builder use forge` / `kiri builder update`), so
+  Kiri and Kiri Forge release and update independently, like Docker and
+  BuildKit.
+- **`kiri_forge` library**: the parser, isolated planner, `.dockerignore`
+  context walker, `COPY`/`ADD` engine, layer splicer, and `ports` traits.
 
 ## What it reads
 
@@ -61,7 +72,24 @@ same result as `docker build` does, byte for byte where it can.
 
 ## Use
 
-Kiri depends on it at a tagged release:
+Run `kiri-forge` directly:
+
+```sh
+kiri-forge version
+kiri-forge build -t myapp:latest -o type=tar,dest=myapp.tar .
+kiri-forge worker --socket /run/kiri/forge.sock --state /var/lib/kiri/build
+```
+
+Inside Kiri, check for and install newer `kiri-forge` releases independently of
+Kiri updates:
+
+```sh
+kiri builder status
+kiri builder check
+kiri builder update
+```
+
+Or use `kiri-forge` as a Rust library at a tagged release:
 
 ```toml
 kiri-forge = { git = "https://github.com/libracoder/kiri-forge", tag = "v0.1.0" }
