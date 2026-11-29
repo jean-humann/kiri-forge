@@ -1,6 +1,6 @@
 //! `kiri-forge`: standalone Dockerfile build engine and persistent RPC worker.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -11,12 +11,28 @@ use serde_json::{Map, Value, json};
 
 use kiri_forge::build::{self, Event, NamedContext, Outcome, Plain};
 use kiri_forge::cache::StepCache;
+use kiri_forge::cache_export::{
+    CacheBuildData, CacheExportSpec, CacheImportSpec, INLINE_CACHE_ANNOTATION, LazyCacheStore,
+    RegistryCacheBackend, RegistryImageBackend, build_inline_cache_annotation,
+    export_cache_to_local, export_cache_to_registry, import_cache_from_local_for_platforms,
+    import_cache_metadata_from_registry, parse_cache_from, parse_cache_to,
+};
+use kiri_forge::convert::platform as conv_platform;
 use kiri_forge::isolate::{Planner, SERVE_ARG};
-use kiri_forge::ports::{Network, Platform, Ulimit};
+use kiri_forge::ports::{Digest, ImageSource as _, LayerStore, Network, Platform, Ulimit};
+use kiri_forge::registry::{RegistryClient, RegistryConfig, RegistryRef, RegistrySource};
 use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
+use kiri_forge::sandbox::SANDBOX_ARG;
 use kiri_forge::standalone::{
-    LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient,
-    discover_engine_socket, export_docker_tar, export_local_dir, export_oci_dir, export_oci_tar,
+    LocalStore, StandaloneImageSource, StandaloneStepRunner, UnixHttpClient, build_multi_oci_index,
+    discover_engine_socket, export_docker_tar, export_local_dir, export_multi_oci_dir,
+    export_multi_oci_tar, export_oci_dir_with_annotations, export_oci_tar_with_annotations,
+    resolve_ssh_specs,
+};
+use kiri_forge::store_gc::{
+    PruneOptions, compute_du, du_to_json, ensure_state_paths, format_du_text, format_images_text,
+    format_prune_text, images_to_json, list_images, parse_byte_size, prune_store, prune_to_json,
+    remove_images,
 };
 use kiri_forge::worker::{self, BUILD_STACK};
 
@@ -26,7 +42,11 @@ Usage:  kiri-forge <command> [options]
 Kiri Forge — standalone Dockerfile build engine and persistent worker daemon.
 
 Commands:
-  build      Build an image from a Dockerfile (standalone tar/OCI or via Kiri/Docker)
+  build      Build an image from a Dockerfile (standalone or via Kiri/Docker)
+  images     List images built in the standalone store
+  rmi        Remove one or more images from the standalone store
+  du         Show standalone build cache and image disk usage
+  prune      Reclaim unused standalone build cache and dangling storage
   worker     Run the persistent Unix-socket RPC worker daemon for Kiri
   version    Print the kiri-forge version and protocol metadata
   help       Show help for kiri-forge or a subcommand
@@ -47,17 +67,23 @@ Options:
       --build-arg list           Set build-time variables (KEY=VAL or KEY)
       --label list               Set image metadata labels
       --target string            Set target build stage to build
-      --platform string          Set target platform (e.g. linux/amd64, linux/arm64)
+      --platform string          Set target platform(s) (e.g. linux/amd64,linux/arm64)
       --progress string          Progress output type (auto, plain, tty, quiet)
       --iidfile string           Write the built image ID to the file
       --secret list              Secret to expose to the build (id=x,src=path or id=x,env=VAR)
       --ssh list                 SSH agent socket to expose (default|<id>[=<socket>])
       --build-context list       Additional build contexts (name=docker-image://ref, name=URL, name=path)
+      --cache-from list          External cache sources (type=local,src=dir or type=registry,ref=ref)
+      --cache-to list            Cache export destinations (type=local,dest=dir[,mode=min|max], type=inline, type=registry,ref=ref)
   -o, --output string            Output destination:
                                    type=oci,dest=<file.tar>
                                    type=tar,dest=<file.tar>
                                    type=docker[,dest=<file.tar>][,rewrite-timestamp=true][,source-date-epoch=N]
                                    type=local,dest=<dir>
+                                   type=registry[,dest=<ref>][,name=<ref>][,push=true|false][,registry.insecure=true]
+                                   type=image[,name=<ref>][,push=true][,registry.insecure=true]
+      --push                     Push built image(s) directly to OCI/Docker registry (shorthand for -o type=registry)
+      --insecure-registry list   Allow plain HTTP / self-signed TLS for specified registry host
       --oci-dir string           Local OCI image layout directory for base images and/or output
       --standalone               Build in-process without delegating to /kiri/build
       --network string           Networking mode for RUN instructions (default, none, host)
@@ -65,10 +91,61 @@ Options:
       --ulimit list              Ulimit options (name=soft[:hard])
       --no-cache                 Do not use cache when building the image
       --no-cache-filter list     Do not cache specified stages
+      --pull                     Always attempt to pull a newer version of the image(s)
       --allow list               Extra privileged entitlement (network.host, security.insecure)
       --load                     Load the built image into the engine store
   -q, --quiet                    Suppress build output and print image ID on success
   -h, --help                     Print help
+";
+
+const HELP_DU: &str = "\
+Usage:  kiri-forge du [OPTIONS]
+
+Show disk usage of the persistent standalone store and build cache.
+
+Options:
+  -v, --verbose       Show per-layer and per-cache-mount details
+      --json          Output usage summary as JSON
+      --state <dir>   Override standalone state directory
+  -h, --help          Print help
+";
+
+const HELP_PRUNE: &str = "\
+Usage:  kiri-forge prune [OPTIONS]
+
+Remove unused standalone build cache, retired layers, and dangling images.
+
+Options:
+  -a, --all                    Remove all build cache entries, copy-index, mounts-cache, and dangling images
+  -f, --force                  Do not prompt for confirmation (compatibility no-op; prune is non-interactive)
+      --keep-storage <bytes>   Keep at most this amount of storage (e.g. 500MB, 2GiB)
+      --include-images         Also prune tagged images when using --all or --keep-storage
+  -v, --verbose                Print every removed record
+      --json                   Output prune summary as JSON
+      --state <dir>            Override standalone state directory
+  -h, --help                   Print help
+";
+
+const HELP_IMAGES: &str = "\
+Usage:  kiri-forge images [OPTIONS]
+
+List images stored in the persistent standalone local store.
+
+Options:
+  -q, --quiet         Only print image IDs
+      --json          Output image list as JSON
+      --state <dir>   Override standalone state directory
+  -h, --help          Print help
+";
+
+const HELP_RMI: &str = "\
+Usage:  kiri-forge rmi [OPTIONS] IMAGE [IMAGE...]
+
+Remove one or more tagged images or image IDs from the standalone local store.
+
+Options:
+      --state <dir>   Override standalone state directory
+  -h, --help          Print help
 ";
 
 const HELP_WORKER: &str = "\
@@ -84,6 +161,9 @@ Options:
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(SANDBOX_ARG) {
+        kiri_forge::sandbox::serve();
+    }
     if matches!(
         args.first().map(String::as_str),
         Some(SERVE_ARG | "__kiri_plan_dockerfile")
@@ -101,6 +181,10 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
         None | Some("help" | "--help" | "-h") => {
             match args.get(1).map(String::as_str) {
                 Some("build") => print!("{HELP_BUILD}"),
+                Some("du") => print!("{HELP_DU}"),
+                Some("prune") => print!("{HELP_PRUNE}"),
+                Some("images") => print!("{HELP_IMAGES}"),
+                Some("rmi") => print!("{HELP_RMI}"),
                 Some("worker") => print!("{HELP_WORKER}"),
                 _ => print!("{HELP_MAIN}"),
             }
@@ -119,6 +203,10 @@ fn dispatch(args: &[String]) -> Result<(), i32> {
             print_version(json_out);
             Ok(())
         }
+        Some("du") => run_du_cmd(&args[1..]),
+        Some("prune") => run_prune_cmd(&args[1..]),
+        Some("images") => run_images_cmd(&args[1..]),
+        Some("rmi") => run_rmi_cmd(&args[1..]),
         Some("worker") => run_worker_cmd(&args[1..]),
         Some("build") => run_build_on_large_stack(&args[1..]),
         Some(other) => {
@@ -227,6 +315,8 @@ enum OutputSpec {
     OciTar(PathBuf),
     DockerTar(PathBuf),
     LocalDir(PathBuf),
+    Registry,
+    Image,
 }
 
 #[derive(Debug)]
@@ -235,16 +325,23 @@ struct BuildCli {
     dockerfile: Option<String>,
     stdin_dockerfile: bool,
     tags: Vec<String>,
+    push_targets: Vec<String>,
+    push: bool,
+    insecure_registries: Vec<String>,
+    output_insecure: bool,
     build_args: BTreeMap<String, String>,
     labels: BTreeMap<String, String>,
     target: String,
     platform: Option<String>,
+    platforms: Vec<conv_platform::Platform>,
     quiet: bool,
     iidfile: Option<PathBuf>,
     secrets: BTreeMap<String, Vec<u8>>,
     ssh: Vec<(String, Vec<PathBuf>)>,
     named_contexts: BTreeMap<String, NamedContext>,
     contexts_json: Map<String, Value>,
+    cache_from: Vec<CacheImportSpec>,
+    cache_to: Vec<CacheExportSpec>,
     output: OutputSpec,
     rewrite_timestamp: bool,
     exporter_epoch: Option<String>,
@@ -253,6 +350,7 @@ struct BuildCli {
     ulimits: Vec<Ulimit>,
     no_cache: bool,
     no_cache_filter: Vec<String>,
+    pull: bool,
     allow: Vec<String>,
     standalone: bool,
     oci_dir: Option<PathBuf>,
@@ -274,6 +372,8 @@ fn takes_value(flag: &str) -> bool {
             | "--secret"
             | "--ssh"
             | "--build-context"
+            | "--cache-from"
+            | "--cache-to"
             | "-o"
             | "--output"
             | "--network"
@@ -282,6 +382,7 @@ fn takes_value(flag: &str) -> bool {
             | "--no-cache-filter"
             | "--allow"
             | "--oci-dir"
+            | "--insecure-registry"
     )
 }
 
@@ -295,16 +396,23 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         dockerfile: None,
         stdin_dockerfile: false,
         tags: Vec::new(),
+        push_targets: Vec::new(),
+        push: false,
+        insecure_registries: Vec::new(),
+        output_insecure: false,
         build_args: BTreeMap::new(),
         labels: BTreeMap::new(),
         target: String::new(),
         platform: None,
+        platforms: Vec::new(),
         quiet: false,
         iidfile: None,
         secrets: BTreeMap::new(),
         ssh: Vec::new(),
         named_contexts: BTreeMap::new(),
         contexts_json: Map::new(),
+        cache_from: Vec::new(),
+        cache_to: Vec::new(),
         output: OutputSpec::Engine,
         rewrite_timestamp: false,
         exporter_epoch: None,
@@ -313,11 +421,13 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         ulimits: Vec::new(),
         no_cache: false,
         no_cache_filter: Vec::new(),
+        pull: false,
         allow: Vec::new(),
         standalone: false,
         oci_dir: None,
         load: false,
     };
+    let mut raw_platforms: Vec<String> = Vec::new();
     let mut context: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -370,7 +480,10 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                 let (k, v) = value.split_once('=').unwrap_or((&value, ""));
                 cli.labels.insert(k.to_owned(), v.to_owned());
             }
-            "--platform" => cli.platform = Some(value),
+            "--platform" => {
+                raw_platforms.push(value.clone());
+                cli.platform = Some(value);
+            }
             "--progress" => match value.as_str() {
                 "auto" | "plain" | "tty" => {}
                 "quiet" => cli.quiet = true,
@@ -389,13 +502,20 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                 cli.named_contexts.insert(cname.clone(), nc);
                 cli.contexts_json.insert(cname, jv);
             }
+            "--cache-from" => {
+                cli.cache_from.push(parse_cache_from(&value)?);
+            }
+            "--cache-to" => {
+                cli.cache_to.push(parse_cache_to(&value)?);
+            }
             "-o" | "--output" => {
-                parse_output_spec(
-                    &value,
-                    &mut cli.output,
-                    &mut cli.rewrite_timestamp,
-                    &mut cli.exporter_epoch,
-                )?;
+                parse_output_spec(&value, &mut cli)?;
+            }
+            "--push" => cli.push = true,
+            "--insecure-registry" => {
+                for h in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cli.insecure_registries.push(h.to_owned());
+                }
             }
             "--network" => match value.as_str() {
                 "" | "default" => cli.network = Network::Default,
@@ -410,6 +530,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
             "--ulimit" => cli.ulimits.push(Ulimit::parse(&value)?),
             "--no-cache" => cli.no_cache = true,
             "--no-cache-filter" => cli.no_cache_filter.push(value),
+            "--pull" => cli.pull = true,
             "--allow" => {
                 for e in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
                     if !matches!(e, "network.host" | "security.insecure") {
@@ -436,6 +557,39 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         if let Err(e) = kiri_forge::convert::reference::parse(t) {
             return Err(format!("invalid tag {t:?}: {e}"));
         }
+    }
+    for r in &cli.push_targets {
+        RegistryRef::parse(r).map_err(|e| format!("invalid registry target {r:?}: {e}"))?;
+    }
+    for raw in &raw_platforms {
+        for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let parsed = conv_platform::normalize(&conv_platform::parse(part)?);
+            if !cli.platforms.contains(&parsed) {
+                cli.platforms.push(parsed);
+            }
+        }
+    }
+    if cli.platforms.len() > 1 {
+        cli.platform = Some(
+            cli.platforms
+                .iter()
+                .map(conv_platform::format_all)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        if matches!(cli.output, OutputSpec::DockerTar(_)) || cli.load {
+            return Err(
+                "multi-platform builds cannot be exported to Docker tar or loaded into dockerd (use -o type=oci,dest=..., --oci-dir, or --push)"
+                    .into(),
+            );
+        }
+    } else if cli.platforms.len() == 1 {
+        cli.platform = Some(conv_platform::format_all(&cli.platforms[0]));
+    }
+    if cli.push && cli.tags.is_empty() && cli.push_targets.is_empty() {
+        return Err(
+            "--push / type=registry requires at least one -t/--tag or -o name=<ref>".into(),
+        );
     }
     cli.context_arg = ctx;
     Ok(Some(cli))
@@ -524,54 +678,129 @@ fn parse_named_context(spec: &str) -> Result<(String, NamedContext, Value), Stri
     ))
 }
 
-fn parse_output_spec(
-    spec: &str,
-    out: &mut OutputSpec,
-    rewrite_ts: &mut bool,
-    epoch: &mut Option<String>,
-) -> Result<(), String> {
+fn split_output_kv_pairs(spec: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in spec.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                if !cur.trim().is_empty() {
+                    parts.push(cur.trim().to_owned());
+                }
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_owned());
+    }
+    parts
+}
+
+fn parse_output_spec(spec: &str, cli: &mut BuildCli) -> Result<(), String> {
     if !spec.contains('=') {
-        *out = OutputSpec::LocalDir(PathBuf::from(spec));
+        cli.output = OutputSpec::LocalDir(PathBuf::from(spec));
         return Ok(());
     }
     let mut kind: Option<String> = None;
-    let mut dest: Option<PathBuf> = None;
-    for part in spec.split(',') {
+    let mut dest: Option<String> = None;
+    let mut names: Vec<String> = Vec::new();
+    let mut push_opt: Option<bool> = None;
+
+    for part in split_output_kv_pairs(spec) {
         let (k, v) = part
             .split_once('=')
             .ok_or_else(|| format!("invalid --output option {part:?}"))?;
+        let v = v.trim().trim_matches('"');
         match k.trim() {
-            "type" => kind = Some(v.trim().to_owned()),
-            "dest" => dest = Some(PathBuf::from(v.trim())),
+            "type" => kind = Some(v.to_owned()),
+            "dest" => dest = Some(v.to_owned()),
+            "name" => {
+                for n in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    names.push(n.to_owned());
+                }
+            }
+            "push" => {
+                push_opt = Some(v.parse::<bool>().map_err(|_| format!("invalid push={v}"))?);
+            }
+            "registry.insecure" | "insecure" => {
+                let b = v.parse::<bool>().map_err(|_| format!("invalid {k}={v}"))?;
+                if b {
+                    cli.output_insecure = true;
+                }
+            }
+            "oci-mediatypes" | "unpack" => {
+                let _ = v.parse::<bool>().map_err(|_| format!("invalid {k}={v}"))?;
+            }
             "rewrite-timestamp" => {
-                *rewrite_ts = v
-                    .trim()
+                cli.rewrite_timestamp = v
                     .parse::<bool>()
                     .map_err(|_| format!("invalid rewrite-timestamp={v}"))?;
             }
-            "source-date-epoch" => *epoch = Some(v.trim().to_owned()),
+            "source-date-epoch" => cli.exporter_epoch = Some(v.to_owned()),
             other => return Err(format!("unsupported --output key {other:?}")),
         }
     }
     match kind.as_deref().unwrap_or("local") {
         "oci" => {
             let d = dest.ok_or("output type=oci requires dest=<file.tar>")?;
-            *out = OutputSpec::OciTar(d);
+            cli.output = OutputSpec::OciTar(PathBuf::from(d));
         }
         "tar" => {
             let d = dest.ok_or("output type=tar requires dest=<file.tar>")?;
-            *out = OutputSpec::DockerTar(d);
+            cli.output = OutputSpec::DockerTar(PathBuf::from(d));
         }
         "docker" => {
             if let Some(d) = dest {
-                *out = OutputSpec::DockerTar(d);
+                cli.output = OutputSpec::DockerTar(PathBuf::from(d));
             } else {
-                *out = OutputSpec::Engine;
+                cli.output = OutputSpec::Engine;
             }
         }
         "local" => {
             let d = dest.ok_or("output type=local requires dest=<dir>")?;
-            *out = OutputSpec::LocalDir(d);
+            cli.output = OutputSpec::LocalDir(PathBuf::from(d));
+        }
+        "registry" => {
+            cli.output = OutputSpec::Registry;
+            cli.push = push_opt.unwrap_or(true);
+            if let Some(d) = dest.filter(|s| !s.is_empty()) {
+                names.push(d);
+            }
+            for n in names {
+                if !cli.push_targets.contains(&n) {
+                    cli.push_targets.push(n.clone());
+                }
+                if let Ok(parsed) = kiri_forge::convert::reference::parse(&n)
+                    && parsed.digest.is_empty()
+                    && !cli.tags.contains(&n)
+                {
+                    cli.tags.push(n);
+                }
+            }
+        }
+        "image" => {
+            cli.output = OutputSpec::Image;
+            if let Some(p) = push_opt {
+                cli.push = p;
+            }
+            if let Some(d) = dest.filter(|s| !s.is_empty()) {
+                names.push(d);
+            }
+            for n in names {
+                if !cli.push_targets.contains(&n) {
+                    cli.push_targets.push(n.clone());
+                }
+                if let Ok(parsed) = kiri_forge::convert::reference::parse(&n)
+                    && parsed.digest.is_empty()
+                    && !cli.tags.contains(&n)
+                {
+                    cli.tags.push(n);
+                }
+            }
         }
         other => return Err(format!("unsupported --output type {other:?}")),
     }
@@ -616,17 +845,25 @@ fn run_build_cmd(args: &[String]) -> Result<(), i32> {
         dockerfile_text = Some(String::from_utf8_lossy(&t).into_owned());
     }
 
-    let wants_standalone =
-        cli.standalone || cli.oci_dir.is_some() || !matches!(cli.output, OutputSpec::Engine);
+    let multi_platform = cli.platforms.len() > 1;
+    let wants_standalone = cli.standalone
+        || cli.push
+        || cli.oci_dir.is_some()
+        || !matches!(cli.output, OutputSpec::Engine)
+        || !cli.cache_from.is_empty()
+        || !cli.cache_to.is_empty()
+        || multi_platform;
 
     if !wants_standalone {
-        let Some(sock) = discover_engine_socket() else {
-            eprintln!(
-                "ERROR: failed to build: no Kiri or Docker socket found (pass -o type=tar,dest=out.tar or -o type=oci,dest=out.tar for standalone export)"
-            );
-            return Err(1);
-        };
-        return run_engine_build(&cli, dockerfile_text, &sock);
+        let explicit_socket = std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty());
+        if let Some(sock) = discover_engine_socket()
+            && (explicit_socket || std::os::unix::net::UnixStream::connect(&sock).is_ok())
+        {
+            return run_engine_build(&cli, dockerfile_text, &sock);
+        }
+        // No Kiri or Docker socket is running on this host: automatically
+        // run standalone using LocalStore + RegistrySource!
     }
 
     run_standalone_build(&cli, dockerfile_text, None)
@@ -815,6 +1052,16 @@ fn run_engine_build(
     }) {
         Ok(st) => st,
         Err(e) => {
+            let explicit_sock = std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("KIRI_SOCKET").is_some_and(|v| !v.is_empty());
+            if !explicit_sock
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                )
+            {
+                return run_standalone_build(cli, dockerfile_text, None);
+            }
             eprintln!("ERROR: cannot connect to {}: {e}", sock.display());
             return Err(1);
         }
@@ -856,15 +1103,87 @@ fn run_engine_build(
     Err(1)
 }
 
-fn default_standalone_state_dir() -> Option<PathBuf> {
-    if let Ok(d) = std::env::var("KIRI_FORGE_STATE")
-        && !d.is_empty()
-    {
-        return Some(PathBuf::from(d));
+fn registry_cache_backend(client: &RegistryClient) -> Option<Arc<dyn RegistryCacheBackend>> {
+    Some(Arc::new(client.clone()))
+}
+
+fn registry_image_backend(client: &RegistryClient) -> Option<Box<dyn RegistryImageBackend>> {
+    Some(Box::new(client.clone()))
+}
+
+fn pre_resolve_from_images(
+    dockerfile_bytes: &[u8],
+    target: &str,
+    named_contexts: &BTreeMap<String, NamedContext>,
+    platforms: &[Platform],
+    images: &StandaloneImageSource,
+) {
+    if !target.is_empty() {
+        return;
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join(".cache/kiri-forge"))
+    let Ok(parsed) = kiri_forge::dockerfile::parser::parse(dockerfile_bytes) else {
+        return;
+    };
+    let mut lint = kiri_forge::dockerfile::linter::Linter::new(Default::default());
+    let Ok(df) = kiri_forge::dockerfile::instructions::parse(&parsed.ast, &mut lint) else {
+        return;
+    };
+    let mut seen_stages = BTreeSet::new();
+    let mut jobs: Vec<(String, Platform)> = Vec::new();
+    let mut seen_jobs = BTreeSet::new();
+    for stage in &df.stages {
+        let base = stage.base_name.trim();
+        let lower = base.to_ascii_lowercase();
+        let is_local_alias = lower == "scratch"
+            || seen_stages.contains(&lower)
+            || named_contexts.contains_key(base)
+            || named_contexts.contains_key(&lower);
+        if stage.platform.is_empty()
+            && !base.is_empty()
+            && !base.contains('$')
+            && !is_local_alias
+        {
+            for p in platforms {
+                let k = format!("{base}\n{}/{}/{}", p.os, p.architecture, p.variant);
+                if seen_jobs.insert(k) {
+                    jobs.push((base.to_owned(), p.clone()));
+                }
+            }
+        }
+        if !stage.name.is_empty() {
+            seen_stages.insert(stage.name.to_ascii_lowercase());
+        }
+    }
+    if jobs.len() <= 1 {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = jobs.len().min(4);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((r, p)) = jobs.get(i) else {
+                        return;
+                    };
+                    let _ = images.resolve(r, p);
+                }
+            });
+        }
+    });
+}
+
+fn scope_output_insecure_hosts(
+    reg_cfg: &mut RegistryConfig,
+    push_targets: &[String],
+    tags: &[String],
+) {
+    for raw in push_targets.iter().chain(tags.iter()) {
+        if let Ok(rref) = RegistryRef::parse(raw) {
+            reg_cfg.add_insecure_host(rref.api_host());
+        }
+    }
 }
 
 fn host_platform_for_standalone(using_daemon: bool) -> Platform {
@@ -922,60 +1241,6 @@ fn run_standalone_build(
     }
     let _work_guard = WorkGuard(work.clone());
 
-    let abs_context = match std::path::absolute(Path::new(&cli.context_arg)) {
-        Ok(p) if p.exists() => p.canonicalize().unwrap_or(p),
-        _ => {
-            eprintln!(
-                "ERROR: failed to build: unable to prepare context: path {:?} not found",
-                cli.context_arg
-            );
-            return Err(1);
-        }
-    };
-
-    let (dockerfile_bytes, dockerfile_name) = match dockerfile_text {
-        Some(t) => (t.into_bytes(), "Dockerfile".to_owned()),
-        None => {
-            let rel_or_abs = cli.dockerfile.as_deref().unwrap_or("Dockerfile");
-            let p = if rel_or_abs.starts_with('/') {
-                PathBuf::from(rel_or_abs)
-            } else if cli.dockerfile.is_some() {
-                std::path::absolute(Path::new(rel_or_abs))
-                    .unwrap_or_else(|_| PathBuf::from(rel_or_abs))
-            } else {
-                abs_context.join("Dockerfile")
-            };
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Dockerfile")
-                .to_owned();
-            match fs::read(&p) {
-                Ok(b) => (b, name),
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && p.file_name().is_some_and(|n| n == "Dockerfile") =>
-                {
-                    match fs::read(p.with_file_name("dockerfile")) {
-                        Ok(b) => (b, "dockerfile".to_owned()),
-                        Err(_) => {
-                            eprintln!(
-                                "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: no such file or directory"
-                            );
-                            return Err(1);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: {e}"
-                    );
-                    return Err(1);
-                }
-            }
-        }
-    };
-
     let mut normalized_tags = Vec::new();
     for t in &cli.tags {
         let r = match kiri_forge::convert::reference::parse_normalized_named(t) {
@@ -992,22 +1257,129 @@ fn run_standalone_build(
         normalized_tags.push(r.tag_name_only().to_string());
     }
 
-    let state_root = default_standalone_state_dir()
-        .and_then(|d| fs::create_dir_all(&d).ok().map(|()| d))
-        .unwrap_or_else(|| work.join("state"));
-    let store = match LocalStore::open(&state_root.join("store")) {
+    let state_paths = ensure_state_paths(None)
+        .or_else(|_| ensure_state_paths(Some(&work.join("state"))))
+        .map_err(|e| {
+            eprintln!("ERROR: failed to prepare standalone state directory: {e}");
+            1
+        })?;
+    let store = match LocalStore::open(&state_paths.store) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("ERROR: failed to open local layer store: {e}");
             return Err(1);
         }
     };
-    let cache = match StepCache::open(&state_root.join("steps")) {
+    let cache = match StepCache::open(&state_paths.steps) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERROR: failed to open step cache: {e}");
             return Err(1);
         }
+    };
+
+    let mut reg_cfg = RegistryConfig::from_env();
+    for h in &cli.insecure_registries {
+        reg_cfg.add_insecure_host(h);
+    }
+    if cli.output_insecure {
+        scope_output_insecure_hosts(&mut reg_cfg, &cli.push_targets, &cli.tags);
+    }
+    let reg_client = RegistryClient::new(reg_cfg);
+    let reg_source = RegistrySource::new(reg_client.clone(), Some(Arc::clone(&store)))
+        .with_always_pull(cli.pull);
+
+    let import_platforms: Vec<Platform> = if cli.platforms.is_empty() {
+        vec![host_platform_for_standalone(false)]
+    } else {
+        cli.platforms
+            .iter()
+            .map(|p| Platform {
+                os: p.os.clone(),
+                architecture: p.architecture.clone(),
+                variant: p.variant.clone(),
+            })
+            .collect()
+    };
+
+    // Import external caches (`--cache-from`) before solving any build steps.
+    let mut pending_remote_layers = HashMap::new();
+    for spec in &cli.cache_from {
+        match spec {
+            CacheImportSpec::Local {
+                src, ignore_error, ..
+            } => match import_cache_from_local_for_platforms(src, &store, &cache, &import_platforms) {
+                Ok(stats) if stats.missing_source => {
+                    if !cli.quiet && !ignore_error {
+                        eprintln!(
+                            "WARNING: cache-from local directory {} not found; skipping",
+                            src.display()
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if *ignore_error => {
+                    if !cli.quiet {
+                        eprintln!(
+                            "WARNING: failed to import cache from {}: {e}",
+                            src.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "ERROR: failed to import cache from {}: {e}",
+                        src.display()
+                    );
+                    return Err(1);
+                }
+            },
+            CacheImportSpec::Registry {
+                reference,
+                ignore_error,
+                ..
+            } => {
+                let Some(backend) = registry_cache_backend(&reg_client) else {
+                    if *ignore_error {
+                        if !cli.quiet {
+                            eprintln!(
+                                "WARNING: registry cache import ({reference}) skipped: no registry backend configured"
+                            );
+                        }
+                        continue;
+                    }
+                    eprintln!(
+                        "ERROR: failed to import registry cache {reference}: registry backend is not configured"
+                    );
+                    return Err(1);
+                };
+                match import_cache_metadata_from_registry(
+                    reference,
+                    backend,
+                    &store,
+                    &cache,
+                    &mut pending_remote_layers,
+                ) {
+                    Ok(_) => {}
+                    Err(e) if *ignore_error => {
+                        if !cli.quiet {
+                            eprintln!(
+                                "WARNING: failed to import registry cache {reference}: {e}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: failed to import registry cache {reference}: {e}");
+                        return Err(1);
+                    }
+                }
+            }
+        }
+    }
+    let active_store: Arc<dyn LayerStore> = if pending_remote_layers.is_empty() {
+        Arc::clone(&store) as Arc<dyn LayerStore>
+    } else {
+        Arc::new(LazyCacheStore::new(Arc::clone(&store), pending_remote_layers))
     };
 
     let daemon_client = if let Some(sock) = &load_into_socket {
@@ -1020,70 +1392,281 @@ fn run_standalone_build(
         None
     };
 
+    let ssh_sockets = if cli.ssh.is_empty() {
+        BTreeMap::new()
+    } else {
+        match resolve_ssh_specs(&cli.ssh) {
+            Ok(s) => s,
+            Err(m) => {
+                eprintln!("ERROR: failed to build: {m}");
+                return Err(1);
+            }
+        }
+    };
+    let ssh_ids = (!ssh_sockets.is_empty()).then(|| ssh_sockets.keys().cloned().collect());
+
     let host = host_platform_for_standalone(daemon_client.is_some());
-    let images = StandaloneImageSource::new(cli.oci_dir.clone(), daemon_client.clone());
+    let images = StandaloneImageSource::with_registry(
+        cli.oci_dir.clone(),
+        daemon_client.clone(),
+        reg_source,
+    )
+    .with_store(Arc::clone(&store))
+    .with_always_pull(cli.pull);
+
+    let is_url_context = (cli.context_arg.starts_with("http://")
+        || cli.context_arg.starts_with("https://"))
+        && matches!(
+            kiri_forge::convert::git::parse_git_ref(&cli.context_arg),
+            Ok(None)
+        );
+
+    let mut context_tree: Option<kiri_forge::copy::Tree> = None;
+    let mut context_epoch: Option<i64> = None;
+    let mut context_is_engines = false;
+
+    let (abs_context, dockerfile_bytes, dockerfile_name) = if is_url_context {
+        match prepare_remote_url_context(
+            &cli.context_arg,
+            cli.dockerfile.as_deref(),
+            dockerfile_text,
+            &work,
+            &images,
+        ) {
+            Ok((ctx_path, df_bytes, df_name, tree_opt, epoch_opt)) => {
+                context_tree = tree_opt;
+                context_epoch = epoch_opt;
+                context_is_engines = true;
+                (ctx_path, df_bytes, df_name)
+            }
+            Err(m) => {
+                eprintln!("ERROR: failed to build: {m}");
+                return Err(1);
+            }
+        }
+    } else {
+        let abs_ctx = match std::path::absolute(Path::new(&cli.context_arg)) {
+            Ok(p) if p.exists() => p.canonicalize().unwrap_or(p),
+            _ => {
+                eprintln!(
+                    "ERROR: failed to build: unable to prepare context: path {:?} not found",
+                    cli.context_arg
+                );
+                return Err(1);
+            }
+        };
+        let (df_bytes, df_name) = match dockerfile_text {
+            Some(t) => (t.into_bytes(), "Dockerfile".to_owned()),
+            None => {
+                let rel_or_abs = cli.dockerfile.as_deref().unwrap_or("Dockerfile");
+                let p = if rel_or_abs.starts_with('/') {
+                    PathBuf::from(rel_or_abs)
+                } else if cli.dockerfile.is_some() {
+                    std::path::absolute(Path::new(rel_or_abs))
+                        .unwrap_or_else(|_| PathBuf::from(rel_or_abs))
+                } else {
+                    abs_ctx.join("Dockerfile")
+                };
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Dockerfile")
+                    .to_owned();
+                match fs::read(&p) {
+                    Ok(b) => (b, name),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            && p.file_name().is_some_and(|n| n == "Dockerfile") =>
+                    {
+                        match fs::read(p.with_file_name("dockerfile")) {
+                            Ok(b) => (b, "dockerfile".to_owned()),
+                            Err(_) => {
+                                eprintln!(
+                                    "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: no such file or directory"
+                                );
+                                return Err(1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ERROR: failed to build: failed to read dockerfile: open {rel_or_abs}: {e}"
+                        );
+                        return Err(1);
+                    }
+                }
+            }
+        };
+        (abs_ctx, df_bytes, df_name)
+    };
+
     let runner = StandaloneStepRunner::new(
         work.join("steps"),
         Arc::clone(&store),
         daemon_client.clone(),
         host.clone(),
-    );
+    )
+    .with_shm_size(cli.shm_size)
+    .with_ssh_sockets(ssh_sockets)
+    .with_mounts_cache(state_paths.mounts_cache.clone());
     let planner = Planner::this_binary().ok();
 
     let mut entitlements = BTreeSet::new();
     for e in &cli.allow {
         entitlements.insert(e.clone());
     }
-    let opts = build::Options {
-        target: cli.target.clone(),
-        build_args: cli.build_args.clone(),
-        labels: cli.labels.clone(),
-        tags: normalized_tags,
-        no_cache: cli.no_cache,
-        no_cache_filter: cli.no_cache_filter.clone(),
-        platform: cli.platform.clone(),
-        dockerfile_name: dockerfile_name.clone(),
-        work: work.join("driver"),
-        entitlements,
-        secrets: cli.secrets.clone(),
-        named_contexts: cli.named_contexts.clone(),
-        rewrite_timestamp: cli.rewrite_timestamp,
-        exporter_epoch: cli.exporter_epoch.clone(),
-        network: cli.network,
-        shm_size: cli.shm_size,
-        ulimits: cli.ulimits.clone(),
-        planner,
-        ..build::Options::for_engine(host)
+
+    let target_platforms: Vec<Option<conv_platform::Platform>> = if cli.platforms.is_empty() {
+        vec![None]
+    } else {
+        cli.platforms.iter().cloned().map(Some).collect()
     };
+    let multi_platform = target_platforms.len() > 1;
+    let has_inline_cache = cli
+        .cache_to
+        .iter()
+        .any(|c| matches!(c, CacheExportSpec::Inline { .. }));
+    let has_cache_to = !cli.cache_to.is_empty();
 
     if !cli.quiet && io::stderr().is_terminal() {
         eprintln!("building with Forge");
     }
 
+    let build_cancel = kiri_forge::ports::Cancel::default();
+    let _sig_cancel = StandaloneSignalCancel::arm(build_cancel.clone());
+
     let mut plain = Plain::new();
     let mut warnings = Vec::new();
     let mut stderr = io::stderr();
-    let outcome = build::build(
+
+    let mut built_ids = Vec::with_capacity(target_platforms.len());
+    let mut per_platform_annotations = Vec::with_capacity(target_platforms.len());
+    let mut combined_cache = CacheBuildData::default();
+
+    pre_resolve_from_images(
         &dockerfile_bytes,
-        &abs_context,
-        &opts,
-        build::Ports {
-            runner: &runner,
-            store: &*store,
-            images: &images,
-            cache: &cache,
-        },
-        &mut |e: Event<'_>| {
-            if let Event::Warning { text } = e {
-                warnings.push(text.to_owned());
-                return;
-            }
-            let text = plain.render(&e);
-            if !cli.quiet && !text.is_empty() {
-                let _ = stderr.write_all(text.as_bytes());
-            }
-        },
+        &cli.target,
+        &cli.named_contexts,
+        &import_platforms,
+        &images,
     );
+
+    for (idx, plat) in target_platforms.iter().enumerate() {
+        let driver_work = work.join(format!("driver-{idx}"));
+        if let Err(e) = fs::create_dir_all(&driver_work) {
+            eprintln!("ERROR: failed to create build driver work directory: {e}");
+            return Err(1);
+        }
+        let opts = build::Options {
+            target: cli.target.clone(),
+            build_args: cli.build_args.clone(),
+            labels: cli.labels.clone(),
+            tags: if multi_platform {
+                Vec::new()
+            } else {
+                normalized_tags.clone()
+            },
+            no_cache: cli.no_cache,
+            no_cache_filter: cli.no_cache_filter.clone(),
+            platform: plat.as_ref().map(conv_platform::format_all),
+            dockerfile_name: dockerfile_name.clone(),
+            work: driver_work,
+            entitlements: entitlements.clone(),
+            secrets: cli.secrets.clone(),
+            ssh_ids: ssh_ids.clone(),
+            named_contexts: cli.named_contexts.clone(),
+            context_tree: context_tree.clone(),
+            context_epoch,
+            context_is_engines,
+            rewrite_timestamp: cli.rewrite_timestamp,
+            exporter_epoch: cli.exporter_epoch.clone(),
+            network: cli.network,
+            shm_size: cli.shm_size,
+            ulimits: cli.ulimits.clone(),
+            cancel: build_cancel.clone(),
+            planner: planner.clone(),
+            multi_platform,
+            allow_foreign_no_run: true,
+            export_cache: has_cache_to,
+            ..build::Options::for_engine(host.clone())
+        };
+
+        let outcome = build::build(
+            &dockerfile_bytes,
+            &abs_context,
+            &opts,
+            build::Ports {
+                runner: &runner,
+                store: &*active_store,
+                images: &images,
+                cache: &cache,
+            },
+            &mut |e: Event<'_>| {
+                if let Event::Warning { text } = e {
+                    let s = text.to_owned();
+                    if !warnings.contains(&s) {
+                        warnings.push(s);
+                    }
+                    return;
+                }
+                let text = plain.render(&e);
+                if !cli.quiet && !text.is_empty() {
+                    let _ = stderr.write_all(text.as_bytes());
+                }
+            },
+        );
+        let built = match outcome {
+            Ok(Outcome::Built(b)) => b,
+            Ok(Outcome::Unsupported(reason)) => {
+                let rest = plain.finish();
+                if !cli.quiet && !rest.is_empty() {
+                    let _ = stderr.write_all(rest.as_bytes());
+                }
+                eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
+                return Err(1);
+            }
+            Err(e) => {
+                let rest = plain.finish();
+                if !cli.quiet && !rest.is_empty() {
+                    let _ = stderr.write_all(rest.as_bytes());
+                }
+                let source: String =
+                    e.1.iter()
+                        .map(|r| build::source_snippet(&dockerfile_bytes, &dockerfile_name, r))
+                        .collect();
+                eprint!("{source}");
+                eprintln!("ERROR: failed to build: failed to solve: {}", e.0);
+                return Err(1);
+            }
+        };
+
+        let mut ann = BTreeMap::new();
+        if has_inline_cache {
+            match build_inline_cache_annotation(&built.cache_traces) {
+                Ok(payload) => {
+                    ann.insert(INLINE_CACHE_ANNOTATION.to_owned(), payload);
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed to prepare inline cache metadata: {e}");
+                    return Err(1);
+                }
+            }
+        }
+        per_platform_annotations.push(ann);
+        combined_cache.traces.extend(built.cache_traces);
+        for d in built.layer_diff_ids {
+            if !combined_cache.target_layers.contains(&d) {
+                combined_cache.target_layers.push(d);
+            }
+        }
+        for d in built.all_layer_diff_ids {
+            if !combined_cache.all_layers.contains(&d) {
+                combined_cache.all_layers.push(d);
+            }
+        }
+        built_ids.push(built.id);
+    }
+
     let rest = plain.finish();
     if !cli.quiet && !rest.is_empty() {
         let _ = stderr.write_all(rest.as_bytes());
@@ -1092,55 +1675,232 @@ fn run_standalone_build(
         eprint!("{}", build::warnings_summary(&warnings));
     }
 
-    let built = match outcome {
-        Ok(Outcome::Built(b)) => b,
-        Ok(Outcome::Unsupported(reason)) => {
-            eprintln!("ERROR: failed to build: unsupported feature in standalone mode: {reason}");
+    // Export built image(s) and determine the final image/index digest.
+    let final_id: Digest = if !multi_platform {
+        let id = built_ids[0].clone();
+        let ann = &per_platform_annotations[0];
+        match &cli.output {
+            OutputSpec::OciTar(dest) => {
+                if let Err(e) = export_oci_tar_with_annotations(&store, &id, dest, ann) {
+                    eprintln!(
+                        "ERROR: failed to export OCI archive {}: {e}",
+                        dest.display()
+                    );
+                    return Err(1);
+                }
+            }
+            OutputSpec::DockerTar(dest) => {
+                if let Err(e) = export_docker_tar(&store, &id, dest) {
+                    eprintln!("ERROR: failed to export Docker tar {}: {e}", dest.display());
+                    return Err(1);
+                }
+            }
+            OutputSpec::LocalDir(dest) => {
+                if let Err(e) = export_local_dir(&store, &id, dest) {
+                    eprintln!("ERROR: failed to export directory {}: {e}", dest.display());
+                    return Err(1);
+                }
+            }
+            OutputSpec::Engine | OutputSpec::Registry | OutputSpec::Image => {
+                if let Some(oci_dir) = &cli.oci_dir
+                    && let Err(e) = export_oci_dir_with_annotations(&store, &id, oci_dir, ann)
+                {
+                    eprintln!(
+                        "ERROR: failed to write OCI layout {}: {e}",
+                        oci_dir.display()
+                    );
+                    return Err(1);
+                }
+            }
+        }
+        id
+    } else {
+        let multi =
+            match build_multi_oci_index(&store, &built_ids, &per_platform_annotations) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ERROR: failed to assemble multi-platform OCI index: {e}");
+                    return Err(1);
+                }
+            };
+        let index_bytes = multi.index_bytes;
+        let index_digest = multi.index_digest;
+        if let Err(e) = store.record_multi_index(
+            &index_digest,
+            &index_bytes,
+            &built_ids,
+            &normalized_tags,
+        ) {
+            eprintln!("ERROR: failed to record multi-platform index: {e}");
             return Err(1);
         }
-        Err(e) => {
-            let source: String =
-                e.1.iter()
-                    .map(|r| build::source_snippet(&dockerfile_bytes, &dockerfile_name, r))
-                    .collect();
-            eprint!("{source}");
-            eprintln!("ERROR: failed to build: failed to solve: {}", e.0);
-            return Err(1);
+        match &cli.output {
+            OutputSpec::OciTar(dest) => {
+                if let Err(e) = export_multi_oci_tar(
+                    &store,
+                    &built_ids,
+                    &normalized_tags,
+                    dest,
+                    &per_platform_annotations,
+                ) {
+                    eprintln!(
+                        "ERROR: failed to export multi-platform OCI archive {}: {e}",
+                        dest.display()
+                    );
+                    return Err(1);
+                }
+            }
+            OutputSpec::DockerTar(_) => {
+                eprintln!(
+                    "ERROR: failed to build: multi-platform builds cannot be exported to Docker tar"
+                );
+                return Err(1);
+            }
+            OutputSpec::LocalDir(dest) => {
+                for (plat, id) in target_platforms.iter().zip(&built_ids) {
+                    let sub = match plat {
+                        Some(p) if p.variant.is_empty() => format!("{}_{}", p.os, p.architecture),
+                        Some(p) => format!("{}_{}_{}", p.os, p.architecture, p.variant),
+                        None => "default".into(),
+                    };
+                    if let Err(e) = export_local_dir(&store, id, &dest.join(sub)) {
+                        eprintln!("ERROR: failed to export directory {}: {e}", dest.display());
+                        return Err(1);
+                    }
+                }
+            }
+            OutputSpec::Engine | OutputSpec::Registry | OutputSpec::Image => {
+                if let Some(oci_dir) = &cli.oci_dir
+                    && let Err(e) = export_multi_oci_dir(
+                        &store,
+                        &built_ids,
+                        &normalized_tags,
+                        oci_dir,
+                        &per_platform_annotations,
+                    )
+                {
+                    eprintln!(
+                        "ERROR: failed to write multi-platform OCI layout {}: {e}",
+                        oci_dir.display()
+                    );
+                    return Err(1);
+                }
+            }
         }
+        index_digest
     };
 
-    // Export to the requested destination(s).
-    match &cli.output {
-        OutputSpec::OciTar(dest) => {
-            if let Err(e) = export_oci_tar(&store, &built.id, dest) {
-                eprintln!(
-                    "ERROR: failed to export OCI archive {}: {e}",
-                    dest.display()
-                );
-                return Err(1);
+    // Push to registry if `--push`, `-o type=registry`, or `-o type=image,push=true` was requested.
+    if cli.push {
+        let mut push_refs: Vec<String> = Vec::new();
+        for r in cli.push_targets.iter().chain(cli.tags.iter()) {
+            if !push_refs.contains(r) {
+                push_refs.push(r.clone());
             }
         }
-        OutputSpec::DockerTar(dest) => {
-            if let Err(e) = export_docker_tar(&store, &built.id, dest) {
-                eprintln!("ERROR: failed to export Docker tar {}: {e}", dest.display());
-                return Err(1);
+        if let Some(backend) = registry_image_backend(&reg_client) {
+            match backend.push_images(
+                &store,
+                &built_ids,
+                &push_refs,
+                &per_platform_annotations,
+            ) {
+                Ok(pushed_digest) => {
+                    if !cli.quiet {
+                        for r in &push_refs {
+                            eprintln!("pushed {r} ({pushed_digest})");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed to push image: {e}");
+                    return Err(1);
+                }
+            }
+        } else if multi_platform {
+            eprintln!(
+                "ERROR: failed to push {}: multi-platform registry backend is not configured",
+                push_refs.join(", ")
+            );
+            return Err(1);
+        } else {
+            for target_ref in &push_refs {
+                match reg_client.push_image(&store, &built_ids[0], target_ref) {
+                    Ok(pushed) => {
+                        if !cli.quiet {
+                            eprintln!("pushed {} ({})", pushed.reference, pushed.manifest_digest);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: failed to push {target_ref}: {e}");
+                        return Err(1);
+                    }
+                }
             }
         }
-        OutputSpec::LocalDir(dest) => {
-            if let Err(e) = export_local_dir(&store, &built.id, dest) {
-                eprintln!("ERROR: failed to export directory {}: {e}", dest.display());
-                return Err(1);
-            }
-        }
-        OutputSpec::Engine => {
-            if let Some(oci_dir) = &cli.oci_dir
-                && let Err(e) = export_oci_dir(&store, &built.id, oci_dir)
-            {
-                eprintln!(
-                    "ERROR: failed to write OCI layout {}: {e}",
-                    oci_dir.display()
-                );
-                return Err(1);
+    }
+
+    // Export build cache (`--cache-to`).
+    for spec in &cli.cache_to {
+        match spec {
+            CacheExportSpec::Local {
+                dest,
+                mode,
+                ignore_error,
+                ..
+            } => match export_cache_to_local(dest, *mode, &combined_cache, &store) {
+                Ok(_) => {}
+                Err(e) if *ignore_error => {
+                    if !cli.quiet {
+                        eprintln!("WARNING: failed to export cache to {}: {e}", dest.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed to export cache to {}: {e}", dest.display());
+                    return Err(1);
+                }
+            },
+            CacheExportSpec::Inline { .. } => {}
+            CacheExportSpec::Registry {
+                reference,
+                mode,
+                ignore_error,
+                ..
+            } => {
+                let Some(backend) = registry_cache_backend(&reg_client) else {
+                    if *ignore_error {
+                        if !cli.quiet {
+                            eprintln!(
+                                "WARNING: registry cache export ({reference}) skipped: no registry backend configured"
+                            );
+                        }
+                        continue;
+                    }
+                    eprintln!(
+                        "ERROR: failed to export registry cache {reference}: registry backend is not configured"
+                    );
+                    return Err(1);
+                };
+                match export_cache_to_registry(
+                    reference,
+                    *mode,
+                    &combined_cache,
+                    &store,
+                    &*backend,
+                ) {
+                    Ok(_) => {}
+                    Err(e) if *ignore_error => {
+                        if !cli.quiet {
+                            eprintln!(
+                                "WARNING: failed to export registry cache {reference}: {e}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: failed to export registry cache {reference}: {e}");
+                        return Err(1);
+                    }
+                }
             }
         }
     }
@@ -1154,8 +1914,12 @@ fn run_standalone_build(
         }
     });
     if let Some(sock) = target_load_sock {
+        if multi_platform {
+            eprintln!("ERROR: failed to load built image: --load does not support multi-platform builds");
+            return Err(1);
+        }
         let tar_file = work.join("image-load.tar");
-        if let Err(e) = export_docker_tar(&store, &built.id, &tar_file) {
+        if let Err(e) = export_docker_tar(&store, &built_ids[0], &tar_file) {
             eprintln!("ERROR: failed to prepare image archive for load: {e}");
             return Err(1);
         }
@@ -1167,13 +1931,444 @@ fn run_standalone_build(
     }
 
     if let Some(f) = &cli.iidfile
-        && let Err(e) = fs::write(f, built.id.as_str())
+        && let Err(e) = fs::write(f, final_id.as_str())
     {
         eprintln!("ERROR: failed to write iidfile {}: {e}", f.display());
         return Err(1);
     }
     if cli.quiet {
-        println!("{}", built.id);
+        println!("{final_id}");
     }
     Ok(())
+}
+
+// ---- Storage inspection (`du`, `prune`, `images`, `rmi`) ----
+
+fn take_opt_value(args: &[String], i: &mut usize, inline: Option<String>, flag: &str) -> Result<String, i32> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    let Some(v) = args.get(*i).cloned() else {
+        eprintln!("kiri-forge: {flag} requires a value");
+        return Err(2);
+    };
+    *i += 1;
+    Ok(v)
+}
+
+fn split_flag(a: &str) -> (String, Option<String>) {
+    match a.split_once('=') {
+        Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(v.to_owned())),
+        _ => (a.to_owned(), None),
+    }
+}
+
+fn run_du_cmd(args: &[String]) -> Result<(), i32> {
+    let mut verbose = false;
+    let mut json_out = false;
+    let mut state: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        i += 1;
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP_DU}");
+                return Ok(());
+            }
+            "-v" | "--verbose" => verbose = true,
+            "--json" => json_out = true,
+            "--state" => {
+                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
+            }
+            other => {
+                eprintln!("kiri-forge du: unexpected argument {other:?}");
+                return Err(2);
+            }
+        }
+    }
+    let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
+        eprintln!("kiri-forge du: {e}");
+        1
+    })?;
+    let du = compute_du(&paths).map_err(|e| {
+        eprintln!("kiri-forge du: {e}");
+        1
+    })?;
+    if json_out {
+        println!("{}", du_to_json(&du));
+    } else {
+        print!("{}", format_du_text(&du, verbose));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PruneCli {
+    opts: PruneOptions,
+    verbose: bool,
+    json_out: bool,
+    state: Option<PathBuf>,
+}
+
+fn parse_prune_cli(args: &[String]) -> Result<Option<PruneCli>, i32> {
+    let mut cli = PruneCli::default();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        i += 1;
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP_PRUNE}");
+                return Ok(None);
+            }
+            "-a" | "--all" => cli.opts.all = true,
+            // Prune is already non-interactive; accept Docker's `-f/--force` silently.
+            "-f" | "--force" => {}
+            "--include-images" => cli.opts.include_images = true,
+            "-v" | "--verbose" => cli.verbose = true,
+            "--json" => cli.json_out = true,
+            "--keep-storage" => {
+                let raw = take_opt_value(args, &mut i, inline, "--keep-storage")?;
+                match parse_byte_size(&raw) {
+                    Ok(n) => cli.opts.keep_storage = Some(n),
+                    Err(e) => {
+                        eprintln!("kiri-forge prune: {e}");
+                        return Err(2);
+                    }
+                }
+            }
+            "--state" => {
+                cli.state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
+            }
+            other => {
+                eprintln!("kiri-forge prune: unexpected argument {other:?}");
+                return Err(2);
+            }
+        }
+    }
+    Ok(Some(cli))
+}
+
+fn run_prune_cmd(args: &[String]) -> Result<(), i32> {
+    let Some(cli) = parse_prune_cli(args)? else {
+        return Ok(());
+    };
+    let paths = ensure_state_paths(cli.state.as_deref()).map_err(|e| {
+        eprintln!("kiri-forge prune: {e}");
+        1
+    })?;
+    let report = prune_store(&paths, &cli.opts).map_err(|e| {
+        eprintln!("kiri-forge prune: {e}");
+        1
+    })?;
+    if cli.json_out {
+        println!("{}", prune_to_json(&report));
+    } else {
+        print!("{}", format_prune_text(&report, cli.verbose));
+    }
+    Ok(())
+}
+
+fn run_images_cmd(args: &[String]) -> Result<(), i32> {
+    let mut quiet = false;
+    let mut json_out = false;
+    let mut state: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        i += 1;
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP_IMAGES}");
+                return Ok(());
+            }
+            "-q" | "--quiet" => quiet = true,
+            "--json" => json_out = true,
+            "--state" => {
+                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
+            }
+            other => {
+                eprintln!("kiri-forge images: unexpected argument {other:?}");
+                return Err(2);
+            }
+        }
+    }
+    let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
+        eprintln!("kiri-forge images: {e}");
+        1
+    })?;
+    let imgs = list_images(&paths).map_err(|e| {
+        eprintln!("kiri-forge images: {e}");
+        1
+    })?;
+    if json_out {
+        println!("{}", images_to_json(&imgs));
+    } else if quiet {
+        for img in &imgs {
+            println!("{}", img.id);
+        }
+    } else {
+        print!("{}", format_images_text(&imgs));
+    }
+    Ok(())
+}
+
+fn run_rmi_cmd(args: &[String]) -> Result<(), i32> {
+    let mut state: Option<PathBuf> = None;
+    let mut targets = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        i += 1;
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP_RMI}");
+                return Ok(());
+            }
+            "--state" => {
+                state = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--state")?));
+            }
+            other if other.starts_with('-') => {
+                eprintln!("kiri-forge rmi: unexpected argument {other:?}");
+                return Err(2);
+            }
+            _ => targets.push(flag),
+        }
+    }
+    if targets.is_empty() {
+        eprintln!("kiri-forge rmi: at least one image name or ID is required");
+        return Err(2);
+    }
+    let paths = ensure_state_paths(state.as_deref()).map_err(|e| {
+        eprintln!("kiri-forge rmi: {e}");
+        1
+    })?;
+    let removed = remove_images(&paths, &targets).map_err(|e| {
+        eprintln!("kiri-forge rmi: {e}");
+        1
+    })?;
+    for line in removed {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+type PreparedUrlContext = (
+    PathBuf,
+    Vec<u8>,
+    String,
+    Option<kiri_forge::copy::Tree>,
+    Option<i64>,
+);
+
+fn prepare_remote_url_context(
+    url: &str,
+    dockerfile_opt: Option<&str>,
+    dockerfile_text: Option<String>,
+    work: &Path,
+    images: &StandaloneImageSource,
+) -> Result<PreparedUrlContext, String> {
+    let dl_path = work.join("remote-context-download");
+    let limits = kiri_forge::fetch::Limits::default();
+    let mut f = File::create(&dl_path).map_err(|e| e.to_string())?;
+    let reply = images
+        .fetch_url(url, &mut f)
+        .map_err(|e| format!("failed to fetch remote context {url}: {e}"))?;
+    drop(f);
+    if !(200..300).contains(&reply.status) {
+        return Err(format!(
+            "remote context {url} returned HTTP {}",
+            reply.status
+        ));
+    }
+    let last_modified = reply.last_modified.as_deref().and_then(build::http_time);
+
+    let mut head = Vec::with_capacity(1024);
+    File::open(&dl_path)
+        .and_then(|f| f.take(1024).read_to_end(&mut head))
+        .map_err(|e| e.to_string())?;
+
+    if !kiri_forge::copy::is_archive(&head) {
+        let mut raw = Vec::new();
+        File::open(&dl_path)
+            .and_then(|f| {
+                f.take(build::MAX_DOCKERFILE as u64 + 1)
+                    .read_to_end(&mut raw)
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&dl_path);
+        let df_bytes = match dockerfile_text {
+            Some(t) => t.into_bytes(),
+            None => {
+                if std::str::from_utf8(&raw).is_err() {
+                    return Err("the context URL's Dockerfile is not UTF-8".into());
+                }
+                raw
+            }
+        };
+        let empty_ctx = work.join("empty-url-ctx");
+        fs::create_dir_all(&empty_ctx).map_err(|e| e.to_string())?;
+        return Ok((
+            empty_ctx,
+            df_bytes,
+            "Dockerfile".to_owned(),
+            None,
+            last_modified,
+        ));
+    }
+
+    let tree_dir = work.join("remote-url-tree");
+    fs::create_dir_all(&tree_dir).map_err(|e| e.to_string())?;
+    let tree = kiri_forge::copy::Tree::new(&tree_dir);
+    let unpack_limits = kiri_forge::copy::ContextLimits {
+        bytes: limits.bytes,
+        entries: limits.entries,
+        time: limits.total_time,
+        cancel: Default::default(),
+    };
+    let newest = kiri_forge::copy::unpack_context(&dl_path, &tree, &unpack_limits)
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&dl_path);
+
+    let (df_bytes, df_name) = match dockerfile_text {
+        Some(t) => (t.into_bytes(), "Dockerfile".to_owned()),
+        None => {
+            let want = dockerfile_opt.unwrap_or("Dockerfile");
+            let max = build::MAX_DOCKERFILE as u64 + 1;
+            match tree.read_file_max(want, max) {
+                Ok(b) => {
+                    let n = Path::new(want)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Dockerfile")
+                        .to_owned();
+                    (b, n)
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && Path::new(want)
+                            .file_name()
+                            .is_some_and(|n| n == "Dockerfile") =>
+                {
+                    let lower = want
+                        .strip_suffix("Dockerfile")
+                        .map(|d| format!("{d}dockerfile"))
+                        .unwrap_or_else(|| "dockerfile".into());
+                    let b = tree.read_file_max(&lower, max).map_err(|_| {
+                        format!("failed to read dockerfile: open {want}: no such file or directory")
+                    })?;
+                    (b, "dockerfile".to_owned())
+                }
+                Err(e) => {
+                    return Err(format!("failed to read dockerfile: open {want}: {e}"));
+                }
+            }
+        }
+    };
+    let root_path = tree.path().to_path_buf();
+    Ok((
+        root_path,
+        df_bytes,
+        df_name,
+        Some(tree),
+        last_modified.or(newest),
+    ))
+}
+
+static SIGNAL_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_build_signal(_sig: libc::c_int) {
+    SIGNAL_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+struct StandaloneSignalCancel {
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StandaloneSignalCancel {
+    fn arm(cancel: kiri_forge::ports::Cancel) -> Self {
+        SIGNAL_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `on_build_signal` only performs a lock-free atomic store.
+        unsafe {
+            libc::signal(libc::SIGINT, on_build_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_build_signal as *const () as libc::sighandler_t);
+        }
+        let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let thread = std::thread::Builder::new()
+            .name("kiri-forge-sig".into())
+            .spawn(move || {
+                let mut g = done_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*g {
+                    if SIGNAL_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+                        cancel.cancel();
+                        return;
+                    }
+                    g = done_bg
+                        .1
+                        .wait_timeout(g, std::time::Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            })
+            .ok();
+        StandaloneSignalCancel { done, thread }
+    }
+}
+
+impl Drop for StandaloneSignalCancel {
+    fn drop(&mut self) {
+        {
+            let mut g = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            self.done.1.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_output_insecure_hosts_only_marks_push_targets() {
+        let mut cfg = RegistryConfig::default();
+        scope_output_insecure_hosts(
+            &mut cfg,
+            &["staging-reg.example:5000/org/app:v1".into()],
+            &["127.0.0.1:5001/org/app:v2".into()],
+        );
+        assert!(!cfg.allow_insecure);
+        assert!(cfg.is_insecure("staging-reg.example:5000"));
+        assert!(cfg.is_insecure("127.0.0.1:5001"));
+        assert!(!cfg.is_insecure("registry-1.docker.io"));
+        assert!(!cfg.is_insecure("ghcr.io"));
+        assert!(!cfg.is_insecure("unrelated.example:5000"));
+    }
+
+    #[test]
+    fn parse_prune_cli_accepts_force_compat_flags() {
+        let cli = parse_prune_cli(&[
+            "-a".into(),
+            "-f".into(),
+            "--force".into(),
+            "--include-images".into(),
+            "--keep-storage=512MB".into(),
+            "--json".into(),
+            "--state".into(),
+            "/tmp/kf-state".into(),
+        ])
+        .unwrap()
+        .expect("should parse flags instead of help");
+        assert!(cli.opts.all);
+        assert!(cli.opts.include_images);
+        assert_eq!(cli.opts.keep_storage, Some(512 * 1024 * 1024));
+        assert!(cli.json_out);
+        assert_eq!(cli.state, Some(PathBuf::from("/tmp/kf-state")));
+    }
 }

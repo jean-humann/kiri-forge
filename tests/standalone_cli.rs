@@ -273,8 +273,8 @@ CMD [\"/srv/app/run\"]
 }
 
 #[test]
-fn cli_builds_from_local_oci_dir_and_executes_local_run_step() {
-    let dir = TempDir::new("oci-dir-run");
+fn cli_builds_from_local_oci_dir_without_daemon() {
+    let dir = TempDir::new("oci-dir-copy");
     let oci_dir = dir.path().join("oci-layout");
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
@@ -318,12 +318,13 @@ fn cli_builds_from_local_oci_dir_and_executes_local_run_step() {
 
     let ctx = dir.path().join("ctx");
     fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("extra.txt"), b"added-layer\n").unwrap();
     fs::write(
         ctx.join("Dockerfile"),
         "\
 FROM localbase:1
 WORKDIR /data
-RUN /bin/sh -c 'echo generated > out.txt'
+COPY extra.txt ./out.txt
 ",
     )
     .unwrap();
@@ -331,6 +332,7 @@ RUN /bin/sh -c 'echo generated > out.txt'
     let out_tar = dir.path().join("built.tar");
     let out = Command::new(bin())
         .env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .env("DOCKER_HOST", "unix:///nonexistent")
         .args([
             "build",
             "--standalone",
@@ -344,7 +346,7 @@ RUN /bin/sh -c 'echo generated > out.txt'
         .unwrap();
     assert!(
         out.status.success(),
-        "local RUN build failed: {}",
+        "local OCI COPY build failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
@@ -360,7 +362,327 @@ RUN /bin/sh -c 'echo generated > out.txt'
     let step_entries = unpack_tar_map(&archive[last_layer]);
     assert_eq!(
         step_entries.get("data/out.txt").map(Vec::as_slice),
-        Some(&b"generated\n"[..])
+        Some(&b"added-layer\n"[..])
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn non_linux_refuses_standalone_run_without_ever_spawning_host_process() {
+    use std::sync::Arc;
+    use kiri_forge::ports::{Error, Network, StepRequest, StepRunner};
+    use kiri_forge::standalone::{LocalStore, StandaloneStepRunner};
+
+    let dir = TempDir::new("refuse-host-run");
+    let canary = dir.path().join("MUST_NEVER_EXIST_ON_HOST");
+
+    // 1. Direct `StandaloneStepRunner` API check: returns `Error::Refused` immediately.
+    let store = Arc::new(LocalStore::open(&dir.path().join("store")).unwrap());
+    let runner = StandaloneStepRunner::new(
+        dir.path().join("work"),
+        Arc::clone(&store),
+        None,
+        Platform {
+            os: "linux".into(),
+            architecture: "arm64".into(),
+            variant: "v8".into(),
+        },
+    );
+    let err = runner
+        .run(
+            StepRequest {
+                root_layers: Vec::new(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("touch {}", canary.display()),
+                ],
+                env: vec!["PATH=/usr/bin:/bin".into()],
+                user: String::new(),
+                workdir: "/".into(),
+                network: Network::Default,
+                mounts: Vec::new(),
+                hostname: String::new(),
+                ulimits: Vec::new(),
+                cancel: Default::default(),
+                insecure: false,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Refused(msg) if msg.contains("requires Linux namespaces")),
+        "expected Error::Refused, got {err:?}"
+    );
+    assert!(
+        !canary.exists(),
+        "CRITICAL: host command must NEVER be executed on non-Linux!"
+    );
+
+    // 2. End-to-end CLI check (`kiri-forge build --standalone` with no engine socket).
+    let oci_dir = dir.path().join("oci-layout");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        a => a,
+    };
+    let base_layer = {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_mode(0o755);
+        h.set_size(0);
+        b.append_data(&mut h, "bin/", &[][..]).unwrap();
+        b.into_inner().unwrap()
+    };
+    write_layout(
+        &oci_dir,
+        &[TestImage {
+            name: "localbase:1".into(),
+            platform: Platform {
+                os: "linux".into(),
+                architecture: arch.into(),
+                variant: if arch == "arm64" {
+                    "v8".into()
+                } else {
+                    String::new()
+                },
+            },
+            layers: vec![base_layer],
+            gzip: true,
+            env: vec!["PATH=/usr/bin:/bin".into()],
+            on_build: Vec::new(),
+        }],
+        None,
+    );
+
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        format!(
+            "FROM localbase:1\nRUN /bin/sh -c 'touch {}'\n",
+            canary.display()
+        ),
+    )
+    .unwrap();
+
+    let out_tar = dir.path().join("built.tar");
+    let out = Command::new(bin())
+        .env("KIRI_FORGE_STATE", dir.path().join("state"))
+        .env("DOCKER_HOST", "unix:///nonexistent")
+        .env("KIRI_SOCKET", "/nonexistent")
+        .args([
+            "build",
+            "--standalone",
+            "--oci-dir",
+            oci_dir.to_str().unwrap(),
+            "-o",
+            &format!("type=tar,dest={}", out_tar.display()),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "standalone RUN without Linux namespaces must fail cleanly"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("requires Linux namespaces"),
+        "expected clear refusal message, got:\n{stderr}"
+    );
+    assert!(
+        !canary.exists(),
+        "CRITICAL: host command must NEVER be executed on non-Linux!"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_overlay_upper_tar_extraction_preserves_whiteouts_opaque_hardlinks_and_symlinks() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use kiri_forge::ports::{LayerStore, Removals, WritableFolder};
+    use kiri_forge::standalone::LocalStore;
+
+    let dir = TempDir::new("linux-ovl-upper");
+    let store = LocalStore::open(&dir.path().join("store")).unwrap();
+    let upper = dir.path().join("upper");
+    fs::create_dir_all(upper.join("etc/apk")).unwrap();
+    fs::create_dir_all(upper.join("usr/bin")).unwrap();
+
+    // Mark `etc/apk` opaque via `user.overlay.opaque = "y"`.
+    let apk_c = CString::new(upper.join("etc/apk").as_os_str().as_bytes()).unwrap();
+    unsafe {
+        libc::lsetxattr(
+            apk_c.as_ptr(),
+            c"user.overlay.opaque".as_ptr(),
+            b"y".as_ptr().cast(),
+            1,
+            0,
+        );
+    }
+    fs::write(upper.join("etc/apk/world"), b"ca-certificates\n").unwrap();
+
+    // Mark `etc/old.conf` as an xattr whiteout (`user.overlay.whiteout`).
+    let old_p = upper.join("etc/old.conf");
+    fs::write(&old_p, b"").unwrap();
+    let old_c = CString::new(old_p.as_os_str().as_bytes()).unwrap();
+    unsafe {
+        libc::lsetxattr(
+            old_c.as_ptr(),
+            c"user.overlay.whiteout".as_ptr(),
+            b"".as_ptr().cast(),
+            0,
+            0,
+        );
+    }
+
+    // Hardlinked pair + symlink in `usr/bin`.
+    let bin_a = upper.join("usr/bin/app");
+    let bin_b = upper.join("usr/bin/app-hardlink");
+    fs::write(&bin_a, b"#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::hard_link(&bin_a, &bin_b).unwrap();
+    std::os::unix::fs::symlink("app", upper.join("usr/bin/app-link")).unwrap();
+
+    let nl = store
+        .take_step_layer(
+            WritableFolder {
+                path: upper,
+                removals: Removals::Overlay,
+            },
+            &[],
+        )
+        .unwrap();
+
+    let mut tar_bytes = Vec::new();
+    store.read_layer(&nl.id, &mut tar_bytes).unwrap();
+    let entries: Vec<(String, tar::EntryType)> = tar::Archive::new(tar_bytes.as_slice())
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.path().unwrap().to_string_lossy().into_owned(),
+                e.header().entry_type(),
+            )
+        })
+        .collect();
+
+    assert!(entries.contains(&("etc/apk/.wh..wh..opq".into(), tar::EntryType::Regular)));
+    assert!(entries.contains(&("etc/.wh.old.conf".into(), tar::EntryType::Regular)));
+    assert!(entries.contains(&("usr/bin/app".into(), tar::EntryType::Regular)));
+    assert!(entries.contains(&("usr/bin/app-hardlink".into(), tar::EntryType::Link)));
+    assert!(entries.contains(&("usr/bin/app-link".into(), tar::EntryType::Symlink)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_take_step_layer_mode_ephemeral_and_pipelined_fast_path() {
+    use kiri_forge::ports::{LayerStore, Removals, StepLayerMode, WritableFolder};
+    use kiri_forge::standalone::LocalStore;
+
+    let dir = TempDir::new("linux-step-mode-fastpath");
+    let store_root = dir.path().join("store");
+    let real_d = {
+        let store = LocalStore::open(&store_root).unwrap();
+
+        // 1. Ephemeral staged upper -> O(1) rename into `unpacked/eph-*` without writing `.tar`.
+        let staged_eph = store_root.join("tmp/staged-eph");
+        let unpacked_root = store_root.join("unpacked");
+        fs::create_dir_all(staged_eph.join("opt/tool")).unwrap();
+        fs::write(staged_eph.join("opt/tool/bin"), b"ephemeral-binary\n").unwrap();
+        let out_eph = dir.path().join("out-eph");
+        fs::create_dir_all(&out_eph).unwrap();
+        fs::write(
+            out_eph.join(".staged_upper.json"),
+            json!({
+                "upper": staged_eph.to_string_lossy(),
+                "unpacked_root": unpacked_root.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let eph_nl = store
+            .take_step_layer_mode(
+                WritableFolder {
+                    path: out_eph,
+                    removals: Removals::Overlay,
+                },
+                &[],
+                StepLayerMode::Ephemeral,
+            )
+            .unwrap();
+        assert!(
+            store.layers_list().is_empty(),
+            "Ephemeral mode must NOT write layer tar to layers.index"
+        );
+        let synth_dig = store.diff_id(&eph_nl.id).unwrap();
+        assert!(store.find_layer(&synth_dig).unwrap().is_none());
+        let eph_dir = unpacked_root.join(format!("eph-{}", synth_dig.hex()));
+        assert_eq!(
+            fs::read(eph_dir.join("opt/tool/bin")).unwrap(),
+            b"ephemeral-binary\n"
+        );
+        // Lazy `read_layer` fallback works on demand if tree_view ever needs it.
+        let mut tar_out = Vec::new();
+        store.read_layer(&eph_nl.id, &mut tar_out).unwrap();
+        assert!(!tar_out.is_empty());
+
+        // 2. Pipelined staged upper -> immediate return + background tar commit + drop promotion.
+        let staged_pipe = store_root.join("tmp/staged-pipe");
+        fs::create_dir_all(staged_pipe.join("etc")).unwrap();
+        fs::write(staged_pipe.join("etc/piped.conf"), b"fast=1\n").unwrap();
+        let out_pipe = dir.path().join("out-pipe");
+        fs::create_dir_all(&out_pipe).unwrap();
+        fs::write(
+            out_pipe.join(".staged_upper.json"),
+            json!({
+                "upper": staged_pipe.to_string_lossy(),
+                "unpacked_root": unpacked_root.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pipe_nl = store
+            .take_step_layer_mode(
+                WritableFolder {
+                    path: out_pipe,
+                    removals: Removals::Overlay,
+                },
+                &[],
+                StepLayerMode::Pipelined,
+            )
+            .unwrap();
+        let d = store.diff_id(&pipe_nl.id).unwrap();
+        assert!(store.layers_list().contains(&d));
+        assert!(store_root.join("layers").join(format!("{}.tar", d.hex())).is_file());
+        (d, eph_dir)
+    };
+
+    let (real_d, eph_dir) = real_d;
+    assert!(
+        !eph_dir.exists(),
+        "Drop must remove Ephemeral unpacked directory"
+    );
+    assert!(
+        store_root
+            .join("unpacked")
+            .join(real_d.hex())
+            .join("etc/piped.conf")
+            .is_file(),
+        "Drop must promote completed Pipelined upperdir into unpacked/<hex>"
+    );
+    assert!(
+        store_root
+            .join("unpacked")
+            .join(format!("{}.done", real_d.hex()))
+            .is_file()
     );
 }
 

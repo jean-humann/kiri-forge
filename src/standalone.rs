@@ -4,7 +4,8 @@
 //! 1. Standalone file/directory export (`-o type=oci,dest=...`, `-o type=tar,dest=...`,
 //!    `--oci-dir`, `--standalone`) using [`LocalStore`], local OCI layouts or an
 //!    available Docker/Kiri socket for base images, and either a container socket
-//!    or a local subprocess for `RUN` steps.
+//!    or the Linux namespace + `pivot_root` + `overlayfs` sandbox (`crate::sandbox`)
+//!    for `RUN` steps (refusing unsandboxed execution on non-Linux).
 //! 2. Native Kiri daemon build (`POST /kiri/build` with `"builder": "forge"` and
 //!    optional `/kiri/build/ssh` agent forwarding).
 //! 3. Standard `dockerd` build when the socket returns 404 on `/kiri/build`:
@@ -12,17 +13,19 @@
 //!    HTTP API, then loads the built image tar via `POST /images/load`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+    PermissionsExt as _,
+};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
@@ -31,9 +34,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::layertar::{self, Entry, Kind};
 use crate::ports::{
-    CopyLayer, Digest, Error, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId, LayerStore,
-    MountKind, Network, NewLayer, Platform, PreviousLayer, Removals, ResolvedImage, StepOutcome,
-    StepRequest, StepRunner, Stream, WritableFolder,
+    CopyLayer, Digest, Error, FolderTime, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId,
+    LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals, ResolvedImage,
+    RootView, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream, WritableFolder,
 };
 use crate::splice::{Bodies, Previous, Run};
 
@@ -47,21 +50,280 @@ const REF_ANNOTATION: &str = "org.opencontainers.image.ref.name";
 
 // ---- 1. Local content-addressed layer & image store ----
 
+/// Cached file metadata for fast O(1) layer existence checks on warm builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayerStat {
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    ino: u64,
+}
+
+impl LayerStat {
+    fn of(meta: &fs::Metadata) -> Self {
+        LayerStat {
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn parse(line: &str) -> Option<(Digest, LayerStat)> {
+        let mut parts = line.split_whitespace();
+        let d = Digest::parse(parts.next()?).ok()?;
+        let stat = LayerStat {
+            size: parts.next()?.parse().ok()?,
+            mtime_sec: parts.next()?.parse().ok()?,
+            mtime_nsec: parts.next()?.parse().ok()?,
+            ctime_sec: parts.next()?.parse().ok()?,
+            ctime_nsec: parts.next()?.parse().ok()?,
+            ino: parts.next()?.parse().ok()?,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((d, stat))
+    }
+
+    fn format(&self, d: &Digest) -> String {
+        format!(
+            "{} {} {} {} {} {} {}\n",
+            d.as_str(),
+            self.size,
+            self.mtime_sec,
+            self.mtime_nsec,
+            self.ctime_sec,
+            self.ctime_nsec,
+            self.ino
+        )
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn verify_layers_env() -> bool {
+    matches!(
+        std::env::var("KIRI_BUILD_VERIFY").as_deref(),
+        Ok("1" | "true")
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct EphemeralLayer {
+    unpacked_dir: PathBuf,
+    has_wh: bool,
+    tar_info: Mutex<Option<(PathBuf, Digest)>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct PipelinedLayer {
+    temp_unpacked_dir: PathBuf,
+    unpacked_root: PathBuf,
+    has_wh: bool,
+    state: Mutex<Option<Result<Digest, String>>>,
+    cv: Condvar,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
 /// Local content-addressed layer and image store backed by a folder on disk.
 #[derive(Debug)]
 pub struct LocalStore {
     root: PathBuf,
-    index: Mutex<BTreeSet<Digest>>,
+    index: Arc<Mutex<BTreeSet<Digest>>>,
+    stats: Arc<Mutex<HashMap<Digest, LayerStat>>>,
+    removed: Arc<Mutex<BTreeSet<Digest>>>,
+    dirty: Arc<AtomicBool>,
     images: Mutex<HashMap<Digest, ImageRecord>>,
-    tmp_n: AtomicU64,
+    tmp_n: Arc<AtomicU64>,
+    _active_build_lock: Option<File>,
+    #[cfg(target_os = "linux")]
+    ephemeral: Mutex<HashMap<Digest, Arc<EphemeralLayer>>>,
+    #[cfg(target_os = "linux")]
+    pipelined: Mutex<HashMap<Digest, Arc<PipelinedLayer>>>,
+}
+
+impl Drop for LocalStore {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let piped: Vec<Arc<PipelinedLayer>> = self
+                .pipelined
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for p in piped {
+                if let Some(jh) = p.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = jh.join();
+                }
+                let res = p.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match res {
+                    Some(Ok(real_d)) => {
+                        crate::sandbox::finalize_pipelined_dir(
+                            &p.unpacked_root,
+                            &real_d,
+                            &p.temp_unpacked_dir,
+                        );
+                    }
+                    _ => {
+                        crate::sandbox::force_remove_all(&p.temp_unpacked_dir);
+                    }
+                }
+            }
+
+            let ephs: Vec<Arc<EphemeralLayer>> = self
+                .ephemeral
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for e in ephs {
+                crate::sandbox::force_remove_all(&e.unpacked_dir);
+                if let Some((tar, _)) = e.tar_info.lock().unwrap_or_else(|x| x.into_inner()).take()
+                {
+                    let _ = fs::remove_file(tar);
+                }
+            }
+        }
+        let _ = self.flush();
+    }
+}
+
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a directory", path.display()),
+                ));
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn flock_blocking(file: &File, op: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `file` holds a valid open descriptor for `flock`.
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn store_lock(root: &Path) -> io::Result<File> {
+    let lock_path = root.join("store.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    flock_blocking(&file, libc::LOCK_EX)?;
+    Ok(file)
+}
+
+fn open_active_builds_lock(root: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(root.join("active-builds.lock"))
+}
+
+fn try_flock_nb(file: &File, op: libc::c_int) -> io::Result<bool> {
+    loop {
+        // SAFETY: `file` holds a valid open FD for `flock`.
+        if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+}
+
+fn acquire_shared_build_lock(root: &Path) -> io::Result<Option<File>> {
+    let f = open_active_builds_lock(root)?;
+    flock_blocking(&f, libc::LOCK_SH)?;
+    Ok(Some(f))
+}
+
+/// Attempts a non-blocking exclusive `flock` on `<store>/active-builds.lock`.
+/// Returns `Ok(Some(file))` when no live `LocalStore` holds `LOCK_SH`, or
+/// `Ok(None)` when at least one active build/store is currently running.
+pub(crate) fn try_exclusive_build_lock(root: &Path) -> io::Result<Option<File>> {
+    let f = open_active_builds_lock(root)?;
+    if try_flock_nb(&f, libc::LOCK_EX)? {
+        Ok(Some(f))
+    } else {
+        Ok(None)
+    }
 }
 
 impl LocalStore {
-    /// Opens or initializes a [`LocalStore`] at `root`.
+    /// Opens or initializes a [`LocalStore`] at `root`, acquiring a shared
+    /// `flock(LOCK_SH)` on `active-builds.lock` for concurrent GC coordination.
     pub fn open(root: &Path) -> Result<LocalStore, Error> {
-        for sub in ["layers", "images", "tmp"] {
-            fs::create_dir_all(root.join(sub))?;
+        Self::open_inner(root, true)
+    }
+
+    /// Opens `root` without holding `active-builds.lock` so `prune_store` can probe
+    /// `try_exclusive_build_lock` against genuinely external concurrent builds.
+    pub(crate) fn open_for_prune(root: &Path) -> Result<LocalStore, Error> {
+        Self::open_inner(root, false)
+    }
+
+    fn open_inner(root: &Path, take_build_lock: bool) -> Result<LocalStore, Error> {
+        create_private_dir(root)?;
+        for sub in ["layers", "unpacked", "images", "refs", "tmp", "sandboxes"] {
+            create_private_dir(&root.join(sub))?;
         }
+        for opt in ["compressed", "registry-cache", "indexes"] {
+            let p = root.join(opt);
+            if p.is_dir() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let active_build_lock = if take_build_lock {
+            acquire_shared_build_lock(root)?
+        } else {
+            None
+        };
+        sweep_stale_sandboxes(&root.join("sandboxes"), "step-");
+        sweep_stale_sandboxes(&root.join("tmp"), "step-upper-");
         let mut index = BTreeSet::new();
         match fs::read_to_string(root.join("layers.index")) {
             Ok(text) => {
@@ -74,12 +336,362 @@ impl LocalStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        let mut stats = HashMap::new();
+        if let Ok(text) = fs::read_to_string(root.join("layers.stats")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((d, st)) = LayerStat::parse(line)
+                    && index.contains(&d)
+                {
+                    stats.insert(d, st);
+                }
+            }
+        }
         Ok(LocalStore {
             root: root.to_path_buf(),
-            index: Mutex::new(index),
+            index: Arc::new(Mutex::new(index)),
+            stats: Arc::new(Mutex::new(stats)),
+            removed: Arc::new(Mutex::new(BTreeSet::new())),
+            dirty: Arc::new(AtomicBool::new(false)),
             images: Mutex::new(HashMap::new()),
-            tmp_n: AtomicU64::new(0),
+            tmp_n: Arc::new(AtomicU64::new(0)),
+            _active_build_lock: active_build_lock,
+            #[cfg(target_os = "linux")]
+            ephemeral: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            pipelined: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Root directory of this [`LocalStore`] on disk.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Root directory of this [`LocalStore`].
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    /// Mounts a read-only `overlayfs` view of `layers` backed by `<store>/unpacked/`
+    /// on Linux when running as root.
+    #[cfg(target_os = "linux")]
+    pub fn mount_view(&self, layers: &[LayerId], work: &Path) -> Result<RootView, Error> {
+        crate::sandbox::mount_readonly_view(self, layers, work)
+    }
+
+    /// Every layer digest currently indexed in the store.
+    pub fn layers_list(&self) -> Vec<Digest> {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Byte size on disk of the layer identified by `diff_id`, if present.
+    pub fn layer_size(&self, diff_id: &Digest) -> Option<u64> {
+        if !self
+            .index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(diff_id)
+        {
+            return None;
+        }
+        fs::metadata(self.layer_path(diff_id)).ok().map(|m| m.len())
+    }
+
+    /// Streams and verifies the uncompressed tar of layer `diff_id` into `out`.
+    pub fn read_layer_by_digest(&self, diff_id: &Digest, out: &mut dyn Write) -> Result<u64, Error> {
+        self.read_layer(&LayerId(diff_id.to_string()), out)
+    }
+
+    /// Flushes any buffered layer index and stat changes to disk under `<root>/store.lock`
+    /// with a single durability `sync_all`.
+    pub fn flush(&self) -> io::Result<()> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = store_lock(&self.root)?;
+        let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sts = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rem = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(d) = Digest::parse(line.trim())
+                    && !rem.contains(&d)
+                    && Self::layer_path_in(&self.root, &d).is_file()
+                {
+                    idx.insert(d);
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((d, st)) = LayerStat::parse(line)
+                    && idx.contains(&d)
+                    && !sts.contains_key(&d)
+                {
+                    sts.insert(d, st);
+                }
+            }
+        }
+        sts.retain(|d, _| idx.contains(d));
+        Self::write_index_in(&self.root, &idx)?;
+        Self::write_stats_in(&self.root, &sts)?;
+        rem.clear();
+        self.dirty.store(false, Ordering::Release);
+        for d in [&self.root, &self.root.join("layers")] {
+            if let Ok(f) = File::open(d) {
+                let _ = f.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes `digests` from the layer index and deletes their files and any unpacked caches.
+    pub fn remove_layers(&self, digests: &[Digest]) -> Result<usize, Error> {
+        if digests.is_empty() {
+            return Ok(0);
+        }
+        let _guard = store_lock(&self.root)?;
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_set = self.removed.lock().unwrap_or_else(|e| e.into_inner());
+        let unpacked_roots: Vec<PathBuf> = fs::read_dir(&self.root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let s = name.to_str()?;
+                ((s == "unpacked" || s.starts_with("unpacked-")) && e.path().is_dir())
+                    .then(|| e.path())
+            })
+            .collect();
+        let comp_dir = self.root.join("compressed");
+        let mut removed = 0usize;
+        for d in digests {
+            let had = index.remove(d);
+            stats.remove(d);
+            removed_set.insert(d.clone());
+            let hex = d.hex();
+            let tar = self.layer_path(d);
+            if fs::remove_file(&tar).is_ok() || had {
+                removed += 1;
+            }
+            for uroot in &unpacked_roots {
+                let unpacked = uroot.join(hex);
+                if unpacked.exists() {
+                    #[cfg(target_os = "linux")]
+                    crate::sandbox::force_remove_all(&unpacked);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = fs::remove_dir_all(&unpacked);
+                }
+                for ext in ["done", "wh", "lock"] {
+                    let _ = fs::remove_file(uroot.join(format!("{hex}.{ext}")));
+                }
+            }
+            let _ = fs::remove_file(comp_dir.join(format!("{hex}.tgz")));
+            let _ = fs::remove_file(comp_dir.join(format!("{hex}.json")));
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(d) = Digest::parse(line.trim())
+                    && !removed_set.contains(&d)
+                    && Self::layer_path_in(&self.root, &d).is_file()
+                {
+                    index.insert(d);
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((d, st)) = LayerStat::parse(line)
+                    && index.contains(&d)
+                    && !stats.contains_key(&d)
+                {
+                    stats.insert(d, st);
+                }
+            }
+        }
+        stats.retain(|d, _| index.contains(d));
+        self.write_index(&index)?;
+        self.write_stats(&stats)?;
+        removed_set.clear();
+        self.dirty.store(false, Ordering::Release);
+        for d in [&self.root, &self.root.join("layers")] {
+            if let Ok(f) = File::open(d) {
+                let _ = f.sync_all();
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Records a named reference (`refs/<sha256>.json`) pointing to an image or multi-platform index.
+    pub fn record_ref(
+        &self,
+        reference: &str,
+        id: &Digest,
+        manifests: &[Digest],
+    ) -> Result<(), Error> {
+        let familiar = familiar_tags(&[reference.to_owned()])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| reference.to_owned());
+        let key = Digest::of(reference.as_bytes());
+        let ref_path = self.root.join("refs").join(format!("{}.json", key.hex()));
+        let manifest_list: Vec<&str> = manifests.iter().map(Digest::as_str).collect();
+        if let Ok(existing) = fs::read(&ref_path)
+            && let Ok(v) = serde_json::from_slice::<Value>(&existing)
+            && v["id"].as_str() == Some(id.as_str())
+            && v["ref"].as_str() == Some(reference)
+            && v["manifests"]
+                .as_array()
+                .is_some_and(|a| a.iter().filter_map(|x| x.as_str()).eq(manifest_list.iter().copied()))
+        {
+            return Ok(());
+        }
+        let disk = json!({
+            "ref": reference,
+            "familiar": familiar,
+            "id": id.as_str(),
+            "manifests": manifest_list,
+            "updated_at": now_secs(),
+        });
+        fs::create_dir_all(self.root.join("refs"))?;
+        write_atomic(&ref_path, disk.to_string().as_bytes())?;
+        Ok(())
+    }
+
+    /// Records a multi-platform OCI Image Index metadata file and its tag references.
+    pub fn record_multi_index(
+        &self,
+        index_id: &Digest,
+        index_bytes: &[u8],
+        platform_ids: &[Digest],
+        names: &[String],
+    ) -> Result<(), Error> {
+        let indexes_dir = self.root.join("indexes");
+        create_private_dir(&indexes_dir)?;
+        let disk = json!({
+            "id": index_id.as_str(),
+            "index_b64": crate::rpc::b64::encode(index_bytes),
+            "manifests": platform_ids.iter().map(Digest::as_str).collect::<Vec<_>>(),
+            "names": names,
+            "updated_at": now_secs(),
+        });
+        write_atomic(
+            &indexes_dir.join(format!("{}.json", index_id.hex())),
+            disk.to_string().as_bytes(),
+        )?;
+        for name in names {
+            self.record_ref(name, index_id, platform_ids)?;
+        }
+        Ok(())
+    }
+    /// Retrieves a locally built/tagged image from `refs/` + `images/` matching
+    /// `reference` and `platform`, verifying all layer tar files are present.
+    pub fn resolve_local_image(
+        &self,
+        reference: &str,
+        platform: &Platform,
+    ) -> Option<(ResolvedImage, Vec<u8>, HashMap<String, PathBuf>)> {
+        let mut candidates = vec![reference.to_owned()];
+        if let Ok(r) = crate::convert::reference::parse_normalized_named(reference) {
+            let full = r.clone().tag_name_only().to_string();
+            let fam = r.tag_name_only().familiar();
+            if !candidates.contains(&full) {
+                candidates.push(full);
+            }
+            if !candidates.contains(&fam) {
+                candidates.push(fam);
+            }
+        }
+        for cand in &candidates {
+            let key = Digest::of(cand.as_bytes());
+            let Ok(bytes) = fs::read(self.root.join("refs").join(format!("{}.json", key.hex())))
+            else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let mut image_ids = Vec::new();
+            if let Some(id_str) = v["id"].as_str()
+                && let Ok(id) = Digest::parse(id_str)
+            {
+                image_ids.push(id);
+            }
+            if let Some(arr) = v["manifests"].as_array() {
+                for m in arr {
+                    if let Some(s) = m.as_str()
+                        && let Ok(id) = Digest::parse(s)
+                        && !image_ids.contains(&id)
+                    {
+                        image_ids.push(id);
+                    }
+                }
+            }
+            for id in image_ids {
+                if let Some(found) = self.match_local_image(&id, reference, platform) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn match_local_image(
+        &self,
+        id: &Digest,
+        reference: &str,
+        platform: &Platform,
+    ) -> Option<(ResolvedImage, Vec<u8>, HashMap<String, PathBuf>)> {
+        let rec = self.recorded_image(id)?;
+        let cfg_val = serde_json::from_slice::<Value>(&rec.config).ok()?;
+        if cfg_val["os"].as_str() != Some(platform.os.as_str())
+            || cfg_val["architecture"].as_str() != Some(platform.architecture.as_str())
+        {
+            return None;
+        }
+        if let Some(cfg_var) = cfg_val["variant"].as_str().filter(|s| !s.is_empty())
+            && !platform.variant.is_empty()
+            && cfg_var != platform.variant
+        {
+            return None;
+        }
+        let mut layers = Vec::with_capacity(rec.layers.len());
+        let mut layer_files = HashMap::with_capacity(rec.layers.len());
+        for l in &rec.layers {
+            let diff_id = self.diff_id(l).ok()?;
+            let path = self.layer_file(l)?;
+            let meta = fs::metadata(&path).ok()?;
+            layers.push(LayerBlob {
+                digest: diff_id.clone(),
+                media_type: OCI_LAYER_TAR.to_owned(),
+                size: meta.len(),
+                diff_id: diff_id.clone(),
+            });
+            layer_files.insert(diff_id.to_string(), path);
+        }
+        let config_digest = Digest::of(&rec.config);
+        Some((
+            ResolvedImage {
+                reference: reference.to_owned(),
+                root_digest: id.clone(),
+                manifest_digest: id.clone(),
+                config_digest,
+                layers,
+            },
+            rec.config,
+            layer_files,
+        ))
     }
 
     /// Retrieves a recorded image by its config digest.
@@ -114,35 +726,61 @@ impl LocalStore {
     }
 
     fn layer_path(&self, d: &Digest) -> PathBuf {
-        self.root.join("layers").join(format!("{}.tar", d.hex()))
+        Self::layer_path_in(&self.root, d)
     }
 
-    fn id_digest(&self, layer: &LayerId) -> Result<Digest, Error> {
-        let d =
-            Digest::parse(&layer.0).map_err(|_| Error::NotFound(format!("layer {}", layer.0)))?;
-        if self
-            .index
+    fn layer_path_in(root: &Path, d: &Digest) -> PathBuf {
+        root.join("layers").join(format!("{}.tar", d.hex()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn layer_unpacked_hint(&self, layer: &LayerId) -> Option<(PathBuf, bool)> {
+        let d = Digest::parse(&layer.0).ok()?;
+        if let Some(eph) = self
+            .ephemeral
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&d)
+            .get(&d)
+            .cloned()
         {
-            Ok(d)
-        } else {
-            Err(Error::NotFound(format!("layer {d}")))
+            return Some((eph.unpacked_dir.clone(), eph.has_wh));
+        }
+        if let Some(pipe) = self
+            .pipelined
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&d)
+            .cloned()
+            && pipe.temp_unpacked_dir.is_dir()
+        {
+            return Some((pipe.temp_unpacked_dir.clone(), pipe.has_wh));
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_pipelined(pipe: &PipelinedLayer) -> Result<Digest, Error> {
+        let mut guard = pipe.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = pipe.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match guard.as_ref() {
+            Some(Ok(d)) => Ok(d.clone()),
+            Some(Err(m)) => Err(Error::Io(io::Error::other(m.clone()))),
+            None => Err(Error::Io(io::Error::other("pipelined layer incomplete"))),
         }
     }
 
-    fn write_index(&self, index: &BTreeSet<Digest>) -> io::Result<()> {
-        let text: String = index.iter().map(|d| format!("{d}\n")).collect();
-        write_atomic(&self.root.join("layers.index"), text.as_bytes())
-    }
-
-    fn commit(
-        &self,
-        write: impl FnOnce(&mut HashingWriter<File>) -> Result<(), Error>,
-    ) -> Result<Digest, Error> {
+    #[cfg(target_os = "linux")]
+    fn ensure_ephemeral_tar(&self, eph: &EphemeralLayer) -> Result<(PathBuf, Digest), Error> {
+        let mut guard = eph.tar_info.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref path, ref dig)) = *guard
+            && path.is_file()
+        {
+            return Ok((path.clone(), dig.clone()));
+        }
         let tmp = self.root.join("tmp").join(format!(
-            "{}-{}.tar",
+            "eph-tar-{}-{}.tar",
             std::process::id(),
             self.tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
@@ -151,10 +789,8 @@ impl LocalStore {
             hash: Sha256::new(),
             bytes: 0,
         };
-        let res = write(&mut hw).and_then(|()| {
-            hw.inner.sync_all()?;
-            Ok(Digest::from_hash(&hw.hash.finalize()))
-        });
+        let res = crate::sandbox::write_overlay_upper_tar(&eph.unpacked_dir, &mut hw)
+            .map(|()| Digest::from_hash(&hw.hash.finalize()));
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -162,16 +798,158 @@ impl LocalStore {
                 return Err(e);
             }
         };
-        self.publish(&tmp, &d)?;
+        *guard = Some((tmp.clone(), d.clone()));
+        Ok((tmp, d))
+    }
+
+    fn id_digest(&self, layer: &LayerId) -> Result<Digest, Error> {
+        let d =
+            Digest::parse(&layer.0).map_err(|_| Error::NotFound(format!("layer {}", layer.0)))?;
+        #[cfg(target_os = "linux")]
+        {
+            if self
+                .ephemeral
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&d)
+            {
+                return Ok(d);
+            }
+            if let Some(pipe) = self
+                .pipelined
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&d)
+                .cloned()
+            {
+                return Self::wait_pipelined(&pipe);
+            }
+        }
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if index.contains(&d) {
+            return Ok(d);
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("layers.index")) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(parsed) = Digest::parse(line.trim()) {
+                    index.insert(parsed);
+                }
+            }
+        }
+        if index.contains(&d) {
+            Ok(d)
+        } else {
+            Err(Error::NotFound(format!("layer {d}")))
+        }
+    }
+
+    fn write_index(&self, index: &BTreeSet<Digest>) -> io::Result<()> {
+        Self::write_index_in(&self.root, index)
+    }
+
+    fn write_index_in(root: &Path, index: &BTreeSet<Digest>) -> io::Result<()> {
+        let text: String = index.iter().map(|d| format!("{d}\n")).collect();
+        write_atomic(&root.join("layers.index"), text.as_bytes())
+    }
+
+    fn write_stats(&self, stats: &HashMap<Digest, LayerStat>) -> io::Result<()> {
+        Self::write_stats_in(&self.root, stats)
+    }
+
+    fn write_stats_in(root: &Path, stats: &HashMap<Digest, LayerStat>) -> io::Result<()> {
+        let mut keys: Vec<&Digest> = stats.keys().collect();
+        keys.sort();
+        let text: String = keys.into_iter().map(|d| stats[d].format(d)).collect();
+        write_atomic(&root.join("layers.stats"), text.as_bytes())
+    }
+
+    fn commit(
+        &self,
+        write: impl FnOnce(&mut HashingWriter<File>) -> Result<(), Error>,
+    ) -> Result<Digest, Error> {
+        Self::commit_in(
+            &self.root,
+            &self.index,
+            &self.stats,
+            &self.removed,
+            &self.dirty,
+            &self.tmp_n,
+            write,
+        )
+    }
+
+    fn commit_in(
+        root: &Path,
+        index: &Mutex<BTreeSet<Digest>>,
+        stats: &Mutex<HashMap<Digest, LayerStat>>,
+        removed: &Mutex<BTreeSet<Digest>>,
+        dirty: &AtomicBool,
+        tmp_n: &AtomicU64,
+        write: impl FnOnce(&mut HashingWriter<File>) -> Result<(), Error>,
+    ) -> Result<Digest, Error> {
+        let tmp = root.join("tmp").join(format!(
+            "{}-{}.tar",
+            std::process::id(),
+            tmp_n.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut hw = HashingWriter {
+            inner: File::create(&tmp)?,
+            hash: Sha256::new(),
+            bytes: 0,
+        };
+        let res = write(&mut hw).map(|()| Digest::from_hash(&hw.hash.finalize()));
+        let d = match res {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        Self::publish_in(root, index, stats, removed, dirty, &tmp, &d)?;
         Ok(d)
     }
 
     fn publish(&self, tmp: &Path, d: &Digest) -> Result<(), Error> {
-        fs::rename(tmp, self.layer_path(d))?;
-        File::open(self.root.join("layers"))?.sync_all()?;
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        if index.insert(d.clone()) {
-            self.write_index(&index)?;
+        Self::publish_in(
+            &self.root,
+            &self.index,
+            &self.stats,
+            &self.removed,
+            &self.dirty,
+            tmp,
+            d,
+        )
+    }
+
+    fn publish_in(
+        root: &Path,
+        index: &Mutex<BTreeSet<Digest>>,
+        stats: &Mutex<HashMap<Digest, LayerStat>>,
+        removed: &Mutex<BTreeSet<Digest>>,
+        dirty: &AtomicBool,
+        tmp: &Path,
+        d: &Digest,
+    ) -> Result<(), Error> {
+        let dst = Self::layer_path_in(root, d);
+        fs::rename(tmp, &dst)?;
+        let stat = fs::metadata(&dst).ok().map(|m| LayerStat::of(&m));
+        let mut idx = index.lock().unwrap_or_else(|e| e.into_inner());
+        let inserted = idx.insert(d.clone());
+        drop(idx);
+        let mut stat_changed = false;
+        if let Some(st) = stat {
+            let mut sts = stats.lock().unwrap_or_else(|e| e.into_inner());
+            if sts.get(d) != Some(&st) {
+                sts.insert(d.clone(), st);
+                stat_changed = true;
+            }
+        }
+        let unremoved = removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(d);
+        if inserted || stat_changed || unremoved {
+            dirty.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -239,15 +1017,78 @@ impl LocalStore {
 
 impl LayerStore for LocalStore {
     fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
-        let has = self
+        let mut has = self
             .index
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(diff_id);
         if !has {
+            let intentionally_removed = self
+                .removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(diff_id);
+            if !intentionally_removed
+                && let Ok(text) = fs::read_to_string(self.root.join("layers.index"))
+            {
+                let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(parsed) = Digest::parse(line.trim()) {
+                        index.insert(parsed);
+                    }
+                }
+                has = index.contains(diff_id);
+            }
+            if has && let Ok(text) = fs::read_to_string(self.root.join("layers.stats")) {
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some((d, st)) = LayerStat::parse(line) {
+                        stats.entry(d).or_insert(st);
+                    }
+                }
+            }
+        }
+        if !has {
             return Ok(None);
         }
         let p = self.layer_path(diff_id);
+        let mark_removed = |d: &Digest, rm_file: bool| {
+            if rm_file {
+                let _ = fs::remove_file(&p);
+            }
+            self.index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(d);
+            self.stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(d);
+            self.removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(d.clone());
+            self.dirty.store(true, Ordering::Release);
+        };
+        let Ok(meta) = fs::metadata(&p) else {
+            mark_removed(diff_id, false);
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let cur_stat = LayerStat::of(&meta);
+        if !verify_layers_env() {
+            let matched = self
+                .stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(diff_id)
+                .is_some_and(|s| s == &cur_stat);
+            if matched {
+                return Ok(Some(LayerId(diff_id.to_string())));
+            }
+        }
         match File::open(&p) {
             Ok(mut f) => {
                 let mut h = Sha256::new();
@@ -260,24 +1101,36 @@ impl LayerStore for LocalStore {
                     h.update(&buf[..n]);
                 }
                 if &Digest::from_hash(&h.finalize()) == diff_id {
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    if stats.get(diff_id) != Some(&cur_stat) {
+                        stats.insert(diff_id.clone(), cur_stat);
+                        self.dirty.store(true, Ordering::Release);
+                    }
                     Ok(Some(LayerId(diff_id.to_string())))
                 } else {
-                    self.index
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(diff_id);
-                    let _ = fs::remove_file(&p);
+                    mark_removed(diff_id, true);
                     Ok(None)
                 }
             }
             Err(_) => {
-                self.index
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(diff_id);
+                mark_removed(diff_id, false);
                 Ok(None)
             }
         }
+    }
+
+    fn is_ephemeral_layer(&self, layer: &LayerId) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(parsed) = Digest::parse(&layer.0) {
+            return self
+                .ephemeral
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&parsed);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = layer;
+        false
     }
 
     fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
@@ -285,14 +1138,45 @@ impl LayerStore for LocalStore {
     }
 
     fn layer_file(&self, layer: &LayerId) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if let Ok(parsed) = Digest::parse(&layer.0)
+            && let Some(eph) = self
+                .ephemeral
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&parsed)
+                .cloned()
+        {
+            return self.ensure_ephemeral_tar(&eph).ok().map(|(p, _)| p);
+        }
         let d = self.id_digest(layer).ok()?;
         let p = self.layer_path(&d);
         p.is_file().then_some(p)
     }
 
     fn read_layer(&self, layer: &LayerId, out: &mut dyn Write) -> Result<u64, Error> {
-        let d = self.id_digest(layer)?;
-        let mut f = File::open(self.layer_path(&d))?;
+        #[cfg(target_os = "linux")]
+        let (path, expect_digest) = {
+            if let Ok(parsed) = Digest::parse(&layer.0)
+                && let Some(eph) = self
+                    .ephemeral
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&parsed)
+                    .cloned()
+            {
+                self.ensure_ephemeral_tar(&eph)?
+            } else {
+                let d = self.id_digest(layer)?;
+                (self.layer_path(&d), d)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (path, expect_digest) = {
+            let d = self.id_digest(layer)?;
+            (self.layer_path(&d), d)
+        };
+        let mut f = File::open(path)?;
         let mut hash = Sha256::new();
         let mut buf = vec![0u8; 256 << 10];
         let mut total = 0u64;
@@ -306,8 +1190,10 @@ impl LayerStore for LocalStore {
             total += n as u64;
         }
         let got = Digest::from_hash(&hash.finalize());
-        if got != d {
-            return Err(Error::Mismatch(format!("layer {d} reads back as {got}")));
+        if got != expect_digest {
+            return Err(Error::Mismatch(format!(
+                "layer {expect_digest} reads back as {got}"
+            )));
         }
         Ok(total)
     }
@@ -317,11 +1203,177 @@ impl LayerStore for LocalStore {
         folder: WritableFolder,
         lower: &[LayerId],
     ) -> Result<NewLayer, Error> {
-        let Removals::Listed { removed, opaque } = &folder.removals else {
-            return Err(Error::Unsupported(
-                "overlay uppers are only supported by the engine daemon".into(),
-            ));
+        self.take_step_layer_mode(folder, lower, StepLayerMode::Persistent)
+    }
+
+    fn take_step_layer_mode(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+        mode: StepLayerMode,
+    ) -> Result<NewLayer, Error> {
+        let (removed, opaque) = match &folder.removals {
+            Removals::Overlay => {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(staged) = crate::sandbox::take_staged_upper(&folder.path) {
+                        match mode {
+                            StepLayerMode::Ephemeral => {
+                                let n = self.tmp_n.fetch_add(1, Ordering::Relaxed);
+                                let synth = Digest::of(
+                                    format!(
+                                        "kiri-forge-ephemeral:{}:{n}:{}",
+                                        std::process::id(),
+                                        self.root.display()
+                                    )
+                                    .as_bytes(),
+                                );
+                                let (dir, has_wh) = crate::sandbox::adopt_staged_dir(
+                                    &staged.unpacked_root,
+                                    &format!("eph-{}", synth.hex()),
+                                    &staged.upper_dir,
+                                )?;
+                                crate::sandbox::force_remove_all(&folder.path);
+                                self.ephemeral
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(
+                                        synth.clone(),
+                                        Arc::new(EphemeralLayer {
+                                            unpacked_dir: dir,
+                                            has_wh,
+                                            tar_info: Mutex::new(None),
+                                        }),
+                                    );
+                                return Ok(NewLayer::new(LayerId(synth.to_string())));
+                            }
+                            StepLayerMode::Pipelined => {
+                                let n = self.tmp_n.fetch_add(1, Ordering::Relaxed);
+                                let pend = Digest::of(
+                                    format!(
+                                        "kiri-forge-pipelined:{}:{n}:{}",
+                                        std::process::id(),
+                                        self.root.display()
+                                    )
+                                    .as_bytes(),
+                                );
+                                let (temp_dir, has_wh) = crate::sandbox::adopt_staged_dir(
+                                    &staged.unpacked_root,
+                                    &format!("pend-{}", pend.hex()),
+                                    &staged.upper_dir,
+                                )?;
+                                crate::sandbox::force_remove_all(&folder.path);
+                                let pipe = Arc::new(PipelinedLayer {
+                                    temp_unpacked_dir: temp_dir,
+                                    unpacked_root: staged.unpacked_root,
+                                    has_wh,
+                                    state: Mutex::new(None),
+                                    cv: Condvar::new(),
+                                    worker: Mutex::new(None),
+                                });
+                                let root_c = self.root.clone();
+                                let index_c = Arc::clone(&self.index);
+                                let stats_c = Arc::clone(&self.stats);
+                                let removed_c = Arc::clone(&self.removed);
+                                let dirty_c = Arc::clone(&self.dirty);
+                                let tmp_n_c = Arc::clone(&self.tmp_n);
+                                let pipe_c = Arc::clone(&pipe);
+                                let jh = std::thread::Builder::new()
+                                    .name("kiri-layer-pipe".into())
+                                    .spawn(move || {
+                                        struct AbortGuard<'a>(&'a PipelinedLayer);
+                                        impl Drop for AbortGuard<'_> {
+                                            fn drop(&mut self) {
+                                                let mut st = self
+                                                    .0
+                                                    .state
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if st.is_none() {
+                                                    *st = Some(Err(
+                                                        "pipelined layer worker exited unexpectedly"
+                                                            .into(),
+                                                    ));
+                                                    self.0.cv.notify_all();
+                                                }
+                                            }
+                                        }
+                                        let _guard = AbortGuard(&pipe_c);
+                                        let res = Self::commit_in(
+                                            &root_c,
+                                            &index_c,
+                                            &stats_c,
+                                            &removed_c,
+                                            &dirty_c,
+                                            &tmp_n_c,
+                                            |f| {
+                                                crate::sandbox::write_overlay_upper_tar(
+                                                    &pipe_c.temp_unpacked_dir,
+                                                    f,
+                                                )
+                                            },
+                                        )
+                                        .map_err(|e| e.to_string());
+                                        let mut st = pipe_c
+                                            .state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        *st = Some(res);
+                                        pipe_c.cv.notify_all();
+                                    })
+                                    .map_err(Error::Io)?;
+                                *pipe.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(jh);
+                                self.pipelined
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(pend.clone(), pipe);
+                                return Ok(NewLayer::new(LayerId(pend.to_string())));
+                            }
+                            StepLayerMode::Persistent => {
+                                let d = self.commit(|f| {
+                                    crate::sandbox::write_overlay_upper_tar(&staged.upper_dir, f)
+                                })?;
+                                crate::sandbox::adopt_upper_into_unpacked_root(
+                                    &staged.unpacked_root,
+                                    &d,
+                                    &staged.upper_dir,
+                                );
+                                crate::sandbox::force_remove_all(&folder.path);
+                                return Ok(NewLayer::new(LayerId(d.to_string())));
+                            }
+                        }
+                    }
+                    if let Some((prebuilt_tar, d)) =
+                        crate::sandbox::take_prebuilt_step_tar(&folder.path)
+                    {
+                        let dst_tmp = self.root.join("tmp").join(format!(
+                            "{}-{}.tar",
+                            std::process::id(),
+                            self.tmp_n.fetch_add(1, Ordering::Relaxed)
+                        ));
+                        if fs::rename(&prebuilt_tar, &dst_tmp).is_err() {
+                            fs::copy(&prebuilt_tar, &dst_tmp)?;
+                        }
+                        self.publish(&dst_tmp, &d)?;
+                        crate::sandbox::force_remove_all(&folder.path);
+                        return Ok(NewLayer::new(LayerId(d.to_string())));
+                    }
+                    let d =
+                        self.commit(|f| crate::sandbox::write_overlay_upper_tar(&folder.path, f))?;
+                    crate::sandbox::adopt_upper_into_unpacked(&self.root, &d, &folder.path);
+                    return Ok(NewLayer::new(LayerId(d.to_string())));
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = mode;
+                    return Err(Error::Unsupported(
+                        "overlay uppers require Linux".into(),
+                    ));
+                }
+            }
+            Removals::Listed { removed, opaque } => (removed, opaque),
         };
+        let _ = mode;
         let mut items: BTreeMap<Vec<Vec<u8>>, StepItem> = BTreeMap::new();
         walk_step_upper(&folder.path, "", &mut items)?;
         for r in removed {
@@ -399,7 +1451,6 @@ impl LayerStore for LocalStore {
             bytes: 0,
         };
         let checked = fill(&mut hw).and_then(|()| {
-            hw.inner.sync_all()?;
             let got = Digest::from_hash(&hw.hash.finalize());
             if &got != diff_id {
                 return Err(Error::Mismatch(format!(
@@ -416,11 +1467,15 @@ impl LayerStore for LocalStore {
         Ok(LayerId(diff_id.to_string()))
     }
 
-    fn record_image(&self, image: ImageRecord) -> Result<Digest, Error> {
+    fn record_image(&self, mut image: ImageRecord) -> Result<Digest, Error> {
         let mut diff_ids = Vec::with_capacity(image.layers.len());
+        let mut normalized_layers = Vec::with_capacity(image.layers.len());
         for l in &image.layers {
-            diff_ids.push(self.id_digest(l)?.to_string());
+            let d = self.id_digest(l)?;
+            diff_ids.push(d.to_string());
+            normalized_layers.push(LayerId(d.to_string()));
         }
+        image.layers = normalized_layers;
         let cfg: Value = serde_json::from_slice(&image.config)
             .map_err(|e| Error::Refused(format!("image config: {e}")))?;
         let want: Vec<String> = cfg["rootfs"]["diff_ids"]
@@ -434,22 +1489,109 @@ impl LayerStore for LocalStore {
                 "the config's diff_ids do not match the image's layers".into(),
             ));
         }
+        self.flush()?;
         let id = Digest::of(&image.config);
-        let disk = json!({
-            "id": id.as_str(),
-            "config_b64": crate::rpc::b64::encode(&image.config),
-            "layers": image.layers.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
-            "names": image.names,
-        });
-        write_atomic(
-            &self.root.join("images").join(format!("{}.json", id.hex())),
-            disk.to_string().as_bytes(),
-        )?;
+        let img_path = self.root.join("images").join(format!("{}.json", id.hex()));
+        if !img_path.is_file() {
+            let disk = json!({
+                "id": id.as_str(),
+                "config_b64": crate::rpc::b64::encode(&image.config),
+                "layers": image.layers.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
+                "names": image.names,
+                "created_at": now_secs(),
+            });
+            write_atomic(&img_path, disk.to_string().as_bytes())?;
+            if let Ok(f) = File::open(self.root.join("images")) {
+                let _ = f.sync_all();
+            }
+        }
+        for name in &image.names {
+            self.record_ref(name, &id, std::slice::from_ref(&id))?;
+        }
+        if !image.names.is_empty()
+            && let Ok(f) = File::open(self.root.join("refs"))
+        {
+            let _ = f.sync_all();
+        }
         self.images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), image);
         Ok(id)
+    }
+
+    fn root_view(
+        &self,
+        layers: &[LayerId],
+        times: &[&[FolderTime]],
+        work: &Path,
+    ) -> Result<RootView, Error> {
+        #[cfg(target_os = "linux")]
+        if !layers.is_empty()
+            && times.iter().all(|t| t.is_empty())
+            && let Ok(v) = crate::sandbox::mount_readonly_view(self, layers, work)
+        {
+            return Ok(v);
+        }
+        crate::ports::tree_view(self, layers, times, work)
+    }
+}
+
+pub(crate) fn sweep_stale_sandboxes(dir: &Path, prefix: &str) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let self_pid = std::process::id() as libc::pid_t;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix(prefix) else {
+            continue;
+        };
+        if let Some(dir_name) = s.strip_suffix(".lock") {
+            if !dir.join(dir_name).exists()
+                && let Ok(f) = File::open(e.path())
+            {
+                // SAFETY: non-blocking `flock` check on stale orphan lock file.
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+            continue;
+        }
+        let lock_path = dir.join(format!("{s}.lock"));
+        if lock_path.is_file()
+            && let Ok(lock_f) = OpenOptions::new().read(true).write(true).open(&lock_path)
+        {
+            // SAFETY: non-blocking `flock` reliably detects live holders without PID reuse risk.
+            if unsafe { libc::flock(lock_f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                #[cfg(target_os = "linux")]
+                crate::sandbox::force_remove_all(&e.path());
+                #[cfg(not(target_os = "linux"))]
+                let _ = fs::remove_dir_all(e.path());
+                drop(lock_f);
+                let _ = fs::remove_file(&lock_path);
+            }
+            continue;
+        }
+        let Some((pid_s, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if dead {
+            #[cfg(target_os = "linux")]
+            crate::sandbox::force_remove_all(&e.path());
+            #[cfg(not(target_os = "linux"))]
+            let _ = fs::remove_dir_all(e.path());
+        }
     }
 }
 
@@ -472,16 +1614,14 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.tmp", crate::private::random_hex(6)));
     let tmp = path.with_file_name(tmp_name);
     let mut f = File::create(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
     drop(f);
-    fs::rename(&tmp, path)?;
-    File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    fs::rename(&tmp, path)
 }
 
 fn check_rel_path(p: &str) -> Result<(), Error> {
@@ -874,11 +2014,22 @@ pub fn export_docker_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> 
     r
 }
 
-fn build_oci_metadata(
+struct BuiltOciManifest {
+    image_id: Digest,
+    rec: ImageRecord,
+    manifest_bytes: Vec<u8>,
+    manifest_digest: Digest,
+    platform: serde_json::Map<String, Value>,
+}
+
+fn build_oci_manifest_part(
     store: &LocalStore,
     image_id: &Digest,
-    rec: &ImageRecord,
-) -> Result<(Vec<u8>, Digest, Vec<u8>), Error> {
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<BuiltOciManifest, Error> {
+    let rec = store
+        .recorded_image(image_id)
+        .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
     let mut layer_descs = Vec::with_capacity(rec.layers.len());
     for l in &rec.layers {
         let d = store.diff_id(l)?;
@@ -897,12 +2048,19 @@ fn build_oci_metadata(
         "digest": image_id.as_str(),
         "size": rec.config.len(),
     });
-    let manifest_val = json!({
+    let mut manifest_val = json!({
         "schemaVersion": 2,
         "mediaType": OCI_MANIFEST,
         "config": config_desc,
         "layers": layer_descs,
     });
+    if !manifest_annotations.is_empty() {
+        let ann: serde_json::Map<String, Value> = manifest_annotations
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        manifest_val["annotations"] = Value::Object(ann);
+    }
     let manifest_bytes =
         serde_json::to_vec(&manifest_val).map_err(|e| io::Error::other(e.to_string()))?;
     let manifest_digest = Digest::of(&manifest_bytes);
@@ -918,16 +2076,40 @@ fn build_oci_metadata(
     if let Some(var) = cfg_json["variant"].as_str().filter(|s| !s.is_empty()) {
         platform.insert("variant".into(), json!(var));
     }
+    if let Some(os_ver) = cfg_json["os.version"].as_str().filter(|s| !s.is_empty()) {
+        platform.insert("os.version".into(), json!(os_ver));
+    }
+    if let Some(feats) = cfg_json["os.features"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        platform.insert("os.features".into(), Value::Array(feats.clone()));
+    }
 
-    let tags = familiar_tags(&rec.names);
+    Ok(BuiltOciManifest {
+        image_id: image_id.clone(),
+        rec,
+        manifest_bytes,
+        manifest_digest,
+        platform,
+    })
+}
+
+fn build_oci_metadata(
+    store: &LocalStore,
+    image_id: &Digest,
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<(BuiltOciManifest, Vec<u8>), Error> {
+    let part = build_oci_manifest_part(store, image_id, manifest_annotations)?;
+    let tags = familiar_tags(&part.rec.names);
     let manifests: Vec<Value> = if tags.is_empty() {
         let mut desc = json!({
             "mediaType": OCI_MANIFEST,
-            "digest": manifest_digest.as_str(),
-            "size": manifest_bytes.len(),
+            "digest": part.manifest_digest.as_str(),
+            "size": part.manifest_bytes.len(),
         });
-        if !platform.is_empty() {
-            desc["platform"] = Value::Object(platform);
+        if !part.platform.is_empty() {
+            desc["platform"] = Value::Object(part.platform.clone());
         }
         vec![desc]
     } else {
@@ -935,15 +2117,15 @@ fn build_oci_metadata(
             .map(|t| {
                 let mut desc = json!({
                     "mediaType": OCI_MANIFEST,
-                    "digest": manifest_digest.as_str(),
-                    "size": manifest_bytes.len(),
+                    "digest": part.manifest_digest.as_str(),
+                    "size": part.manifest_bytes.len(),
                     "annotations": {
                         REF_ANNOTATION: t,
                         "io.containerd.image.name": t,
                     },
                 });
-                if !platform.is_empty() {
-                    desc["platform"] = Value::Object(platform.clone());
+                if !part.platform.is_empty() {
+                    desc["platform"] = Value::Object(part.platform.clone());
                 }
                 desc
             })
@@ -957,15 +2139,170 @@ fn build_oci_metadata(
     });
     let index_bytes =
         serde_json::to_vec(&index_val).map_err(|e| io::Error::other(e.to_string()))?;
-    Ok((manifest_bytes, manifest_digest, index_bytes))
+    Ok((part, index_bytes))
+}
+
+/// Assembled multi-platform OCI Image Index (`application/vnd.oci.image.index.v1+json`)
+/// ready for OCI layout export or registry push.
+#[derive(Debug)]
+pub struct MultiOciIndex {
+    /// `(manifest_digest, manifest_json_bytes)` for each target platform.
+    pub manifests: Vec<(Digest, Vec<u8>)>,
+    /// Canonical JSON bytes of the OCI Image Index referencing each platform manifest.
+    pub index_bytes: Vec<u8>,
+    /// SHA-256 digest of [`MultiOciIndex::index_bytes`].
+    pub index_digest: Digest,
+}
+
+struct MultiLayoutParts {
+    parts: Vec<BuiltOciManifest>,
+    index_bytes: Vec<u8>,
+    index_digest: Digest,
+    top_index_bytes: Vec<u8>,
+    has_tagged_wrapper: bool,
+}
+
+fn assemble_multi_oci_parts(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<(Vec<BuiltOciManifest>, Vec<u8>, Digest), Error> {
+    if image_ids.is_empty() {
+        return Err(Error::Refused(
+            "multi-platform OCI index requires at least one platform image".into(),
+        ));
+    }
+    let empty = BTreeMap::new();
+    let mut parts = Vec::with_capacity(image_ids.len());
+    let mut platform_descs = Vec::with_capacity(image_ids.len());
+    for (idx, id) in image_ids.iter().enumerate() {
+        let ann = per_platform_annotations.get(idx).unwrap_or(&empty);
+        let part = build_oci_manifest_part(store, id, ann)?;
+        let mut desc = json!({
+            "mediaType": OCI_MANIFEST,
+            "digest": part.manifest_digest.as_str(),
+            "size": part.manifest_bytes.len(),
+        });
+        if !part.platform.is_empty() {
+            desc["platform"] = Value::Object(part.platform.clone());
+        }
+        platform_descs.push(desc);
+        parts.push(part);
+    }
+    let index_val = json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": platform_descs,
+    });
+    let index_bytes =
+        serde_json::to_vec(&index_val).map_err(|e| io::Error::other(e.to_string()))?;
+    let index_digest = Digest::of(&index_bytes);
+    Ok((parts, index_bytes, index_digest))
+}
+
+/// Assembles a multi-platform OCI Image Index (`application/vnd.oci.image.index.v1+json`)
+/// from multiple built single-platform images in `store`.
+pub fn build_multi_oci_index(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<MultiOciIndex, Error> {
+    let (parts, index_bytes, index_digest) =
+        assemble_multi_oci_parts(store, image_ids, per_platform_annotations)?;
+    let manifests = parts
+        .into_iter()
+        .map(|p| (p.manifest_digest, p.manifest_bytes))
+        .collect();
+    Ok(MultiOciIndex {
+        manifests,
+        index_bytes,
+        index_digest,
+    })
 }
 
 /// Exports an OCI Image Layout 1.0.0 tar archive (`oci-layout`, `index.json`, `blobs/sha256/...`) to `dest`.
 pub fn export_oci_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Result<(), Error> {
-    let rec = store
-        .recorded_image(image_id)
-        .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
-    let (manifest_bytes, manifest_digest, index_bytes) = build_oci_metadata(store, image_id, &rec)?;
+    export_oci_tar_with_annotations(store, image_id, dest, &BTreeMap::new())
+}
+
+/// Exports an OCI Image Layout 1.0.0 tar archive with optional manifest annotations (e.g. inline cache).
+pub fn export_oci_tar_with_annotations(
+    store: &LocalStore,
+    image_id: &Digest,
+    dest: &Path,
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let (part, index_bytes) = build_oci_metadata(store, image_id, manifest_annotations)?;
+    write_oci_tar_parts(store, &[part], &index_bytes, None, dest)
+}
+
+/// Exports a multi-platform OCI Image Layout 1.0.0 tar archive with an OCI Image Index to `dest`.
+pub fn export_multi_oci_tar(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    tags: &[String],
+    dest: &Path,
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<Digest, Error> {
+    let layout = build_multi_layout_parts(store, image_ids, tags, per_platform_annotations)?;
+    let extra_blob = layout
+        .has_tagged_wrapper
+        .then_some((&layout.index_digest, layout.index_bytes.as_slice()));
+    write_oci_tar_parts(store, &layout.parts, &layout.top_index_bytes, extra_blob, dest)?;
+    Ok(layout.index_digest)
+}
+
+fn build_multi_layout_parts(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    tags: &[String],
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<MultiLayoutParts, Error> {
+    let (parts, index_bytes, index_digest) =
+        assemble_multi_oci_parts(store, image_ids, per_platform_annotations)?;
+
+    let fam = familiar_tags(tags);
+    let has_tagged_wrapper = !fam.is_empty();
+    let top_index_bytes = if !has_tagged_wrapper {
+        index_bytes.clone()
+    } else {
+        let entries: Vec<Value> = fam
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "mediaType": OCI_INDEX,
+                    "digest": index_digest.as_str(),
+                    "size": index_bytes.len(),
+                    "annotations": {
+                        REF_ANNOTATION: t,
+                        "io.containerd.image.name": t,
+                    },
+                })
+            })
+            .collect();
+        serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": entries,
+        }))
+        .map_err(|e| io::Error::other(e.to_string()))?
+    };
+    Ok(MultiLayoutParts {
+        parts,
+        index_bytes,
+        index_digest,
+        top_index_bytes,
+        has_tagged_wrapper,
+    })
+}
+
+fn write_oci_tar_parts(
+    store: &LocalStore,
+    parts: &[BuiltOciManifest],
+    top_index_bytes: &[u8],
+    extra_blob: Option<(&Digest, &[u8])>,
+    dest: &Path,
+) -> Result<(), Error> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -983,34 +2320,46 @@ pub fn export_oci_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Res
         append_tar_dir(&mut out, "blobs/")?;
         append_tar_dir(&mut out, "blobs/sha256/")?;
         let mut written = BTreeSet::new();
-        for l in &rec.layers {
-            let d = store.diff_id(l)?;
-            if written.insert(d.clone()) {
-                append_tar_layer_from_store(
-                    store,
-                    l,
-                    &format!("blobs/sha256/{}", d.hex()),
+        for part in parts {
+            for l in &part.rec.layers {
+                let d = store.diff_id(l)?;
+                if written.insert(d.clone()) {
+                    append_tar_layer_from_store(
+                        store,
+                        l,
+                        &format!("blobs/sha256/{}", d.hex()),
+                        &mut out,
+                    )?;
+                }
+            }
+            if written.insert(part.image_id.clone()) {
+                append_tar_bytes(
                     &mut out,
+                    &format!("blobs/sha256/{}", part.image_id.hex()),
+                    0o644,
+                    &part.rec.config,
+                )?;
+            }
+            if written.insert(part.manifest_digest.clone()) {
+                append_tar_bytes(
+                    &mut out,
+                    &format!("blobs/sha256/{}", part.manifest_digest.hex()),
+                    0o644,
+                    &part.manifest_bytes,
                 )?;
             }
         }
-        if written.insert(image_id.clone()) {
+        if let Some((d, bytes)) = extra_blob
+            && written.insert(d.clone())
+        {
             append_tar_bytes(
                 &mut out,
-                &format!("blobs/sha256/{}", image_id.hex()),
+                &format!("blobs/sha256/{}", d.hex()),
                 0o644,
-                &rec.config,
+                bytes,
             )?;
         }
-        if written.insert(manifest_digest.clone()) {
-            append_tar_bytes(
-                &mut out,
-                &format!("blobs/sha256/{}", manifest_digest.hex()),
-                0o644,
-                &manifest_bytes,
-            )?;
-        }
-        append_tar_bytes(&mut out, "index.json", 0o644, &index_bytes)?;
+        append_tar_bytes(&mut out, "index.json", 0o644, top_index_bytes)?;
         out.write_all(&layertar::END)?;
         out.flush()?;
         let inner = out.into_inner().map_err(io::IntoInnerError::into_error)?;
@@ -1026,32 +2375,93 @@ pub fn export_oci_tar(store: &LocalStore, image_id: &Digest, dest: &Path) -> Res
 
 /// Writes or merges the built image into a local OCI Image Layout folder `oci_dir`.
 pub fn export_oci_dir(store: &LocalStore, image_id: &Digest, oci_dir: &Path) -> Result<(), Error> {
-    let rec = store
-        .recorded_image(image_id)
-        .ok_or_else(|| Error::NotFound(format!("image {image_id}")))?;
-    let (manifest_bytes, manifest_digest, new_index_bytes) =
-        build_oci_metadata(store, image_id, &rec)?;
+    export_oci_dir_with_annotations(store, image_id, oci_dir, &BTreeMap::new())
+}
+
+/// Writes or merges the built image into a local OCI Image Layout folder `oci_dir` with manifest annotations.
+pub fn export_oci_dir_with_annotations(
+    store: &LocalStore,
+    image_id: &Digest,
+    oci_dir: &Path,
+    manifest_annotations: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let (part, new_index_bytes) = build_oci_metadata(store, image_id, manifest_annotations)?;
+    write_oci_dir_parts(store, &[part], &new_index_bytes, None, oci_dir)
+}
+
+/// Writes or merges a multi-platform OCI Image Index into a local OCI Image Layout folder `oci_dir`.
+pub fn export_multi_oci_dir(
+    store: &LocalStore,
+    image_ids: &[Digest],
+    tags: &[String],
+    oci_dir: &Path,
+    per_platform_annotations: &[BTreeMap<String, String>],
+) -> Result<Digest, Error> {
+    let layout = build_multi_layout_parts(store, image_ids, tags, per_platform_annotations)?;
+    let extra_blob = layout
+        .has_tagged_wrapper
+        .then_some((&layout.index_digest, layout.index_bytes.as_slice()));
+    write_oci_dir_parts(
+        store,
+        &layout.parts,
+        &layout.top_index_bytes,
+        extra_blob,
+        oci_dir,
+    )?;
+    Ok(layout.index_digest)
+}
+
+fn write_oci_dir_parts(
+    store: &LocalStore,
+    parts: &[BuiltOciManifest],
+    new_index_bytes: &[u8],
+    extra_blob: Option<(&Digest, &[u8])>,
+    oci_dir: &Path,
+) -> Result<(), Error> {
+    store.flush()?;
     let blobs = oci_dir.join("blobs/sha256");
     fs::create_dir_all(&blobs)?;
-    for l in &rec.layers {
-        let d = store.diff_id(l)?;
-        let dst = blobs.join(d.hex());
-        if !dst.is_file() {
-            let src = store
-                .layer_file(l)
-                .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-            fs::copy(src, dst)?;
+    for part in parts {
+        for l in &part.rec.layers {
+            let d = store.diff_id(l)?;
+            let dst = blobs.join(d.hex());
+            if !dst.is_file() {
+                let src = store
+                    .layer_file(l)
+                    .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
+                let link_res = match fs::hard_link(&src, &dst) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(&dst);
+                        fs::hard_link(&src, &dst)
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = link_res {
+                    if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EPERM)) {
+                        fs::copy(&src, &dst)?;
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            }
         }
+        write_atomic(&blobs.join(part.image_id.hex()), &part.rec.config)?;
+        write_atomic(
+            &blobs.join(part.manifest_digest.hex()),
+            &part.manifest_bytes,
+        )?;
     }
-    write_atomic(&blobs.join(image_id.hex()), &rec.config)?;
-    write_atomic(&blobs.join(manifest_digest.hex()), &manifest_bytes)?;
+    if let Some((d, bytes)) = extra_blob {
+        write_atomic(&blobs.join(d.hex()), bytes)?;
+    }
     write_atomic(
         &oci_dir.join("oci-layout"),
         br#"{"imageLayoutVersion":"1.0.0"}"#,
     )?;
 
     // Preserve existing unrelated manifests in `index.json` if `oci_dir` already had some.
-    let new_idx: Value = serde_json::from_slice(&new_index_bytes).unwrap_or_default();
+    let new_idx: Value = serde_json::from_slice(new_index_bytes).unwrap_or_default();
     let new_entries = new_idx["manifests"].as_array().cloned().unwrap_or_default();
     let new_refs: BTreeSet<String> = new_entries
         .iter()
@@ -1079,6 +2489,11 @@ pub fn export_oci_dir(store: &LocalStore, image_id: &Digest, oci_dir: &Path) -> 
     let final_bytes =
         serde_json::to_vec(&final_idx).map_err(|e| io::Error::other(e.to_string()))?;
     write_atomic(&oci_dir.join("index.json"), &final_bytes)?;
+    for d in [&blobs, oci_dir] {
+        if let Ok(f) = File::open(d) {
+            let _ = f.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -1096,20 +2511,24 @@ pub fn export_local_dir(
         let p = store
             .layer_file(l)
             .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-        unpack_layer_file(&p, dest_dir)?;
+        crate::ports::apply_layer(dest_dir, File::open(&p)?)?;
     }
     Ok(())
 }
 
-// ---- 3. Image sources: local OCI layout + Docker/Kiri socket + plain HTTP ----
+// ---- 3. Image sources: local OCI layout + Docker/Kiri socket + HTTPS/HTTP OCI Registry ----
 
 /// Resolves and reads base images from a local OCI layout folder (`--oci-dir`),
-/// falling back to a Docker/Kiri daemon socket when available.
+/// an optional Docker/Kiri daemon socket, and the built-in HTTPS/HTTP OCI
+/// Registry v2 client ([`crate::registry::RegistrySource`]).
 #[derive(Debug)]
 pub struct StandaloneImageSource {
     oci_dir: Option<PathBuf>,
     daemon: Option<UnixHttpClient>,
+    store: Option<Arc<LocalStore>>,
+    always_pull: bool,
     imported_images: Mutex<HashMap<String, CachedDaemonImage>>,
+    registry: crate::registry::RegistrySource,
 }
 
 #[derive(Debug, Clone)]
@@ -1122,11 +2541,40 @@ struct CachedDaemonImage {
 
 impl StandaloneImageSource {
     pub fn new(oci_dir: Option<PathBuf>, daemon: Option<UnixHttpClient>) -> Self {
+        Self::with_registry(
+            oci_dir,
+            daemon,
+            crate::registry::RegistrySource::new(crate::registry::RegistryClient::default(), None),
+        )
+    }
+
+    /// Creates a [`StandaloneImageSource`] with an explicit [`crate::registry::RegistrySource`].
+    pub fn with_registry(
+        oci_dir: Option<PathBuf>,
+        daemon: Option<UnixHttpClient>,
+        registry: crate::registry::RegistrySource,
+    ) -> Self {
         StandaloneImageSource {
             oci_dir,
             daemon,
+            store: None,
+            always_pull: false,
             imported_images: Mutex::new(HashMap::new()),
+            registry,
         }
+    }
+
+    /// Attaches a [`LocalStore`] so locally built/tagged base images resolve offline
+    /// without hitting remote registries unless `always_pull` (`--pull`) is set.
+    pub fn with_store(mut self, store: Arc<LocalStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Forces remote registry resolution even when a local or cached tag exists (`--pull`).
+    pub fn with_always_pull(mut self, always_pull: bool) -> Self {
+        self.always_pull = always_pull;
+        self
     }
 
     fn read_oci_blob(root: &Path, d: &Digest) -> Result<Vec<u8>, Error> {
@@ -1190,11 +2638,8 @@ impl StandaloneImageSource {
                 let list_bytes = Self::read_oci_blob(root, &root_digest)?;
                 let list: Value = serde_json::from_slice(&list_bytes)
                     .map_err(|e| Error::Refused(format!("manifest list: {e}")))?;
-                let matched = list["manifests"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|d| platform_matches(&d["platform"], platform))
+                let entries = list["manifests"].as_array().map_or(&[][..], Vec::as_slice);
+                let matched = crate::registry::select_platform_manifest(entries, platform)
                     .ok_or_else(|| {
                         Error::NotFound(format!(
                             "{reference} for {}/{}",
@@ -1249,67 +2694,71 @@ impl StandaloneImageSource {
     }
 }
 
-fn platform_matches(desc_plat: &Value, want: &Platform) -> bool {
-    desc_plat["os"].as_str() == Some(want.os.as_str())
-        && desc_plat["architecture"].as_str() == Some(want.architecture.as_str())
-        && (want.variant.is_empty()
-            || desc_plat["variant"].as_str().unwrap_or_default() == want.variant)
-}
-
-fn copy_decompressed_layer(
-    media_type: &str,
-    blob: &[u8],
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    if media_type.ends_with("+gzip") || media_type.ends_with(".tar.gzip") {
-        io::copy(&mut MultiGzDecoder::new(blob), out)?;
-    } else if media_type.ends_with("+zstd") {
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(blob)
-            .map_err(|e| Error::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))?;
-        io::copy(&mut dec, out)?;
-    } else if media_type.ends_with(".tar")
-        || media_type == "application/vnd.docker.image.rootfs.diff.tar"
-    {
-        out.write_all(blob)?;
-    } else {
-        return Err(Error::Unsupported(format!("layer media type {media_type}")));
-    }
-    Ok(())
-}
-
 impl ImageSource for StandaloneImageSource {
     fn resolve(&self, reference: &str, platform: &Platform) -> Result<ResolvedImage, Error> {
         if let Some(dir) = &self.oci_dir {
             match Self::resolve_in_oci(dir, reference, platform) {
                 Ok(r) => return Ok(r),
-                Err(Error::NotFound(_)) if self.daemon.is_some() => {}
+                Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
         }
-        let key = format!(
-            "{reference}\n{}/{}/{}",
-            platform.os, platform.architecture, platform.variant
-        );
-        if let Some(cached) = self
-            .imported_images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return Ok(cached.resolved.clone());
+        if let Some(daemon) = &self.daemon {
+            let key = format!(
+                "{reference}\n{}/{}/{}",
+                platform.os, platform.architecture, platform.variant
+            );
+            if let Some(cached) = self
+                .imported_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return Ok(cached.resolved.clone());
+            }
+            if let Ok(exported) = daemon.export_base_image(reference, platform) {
+                let resolved = exported.resolved.clone();
+                self.imported_images
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, exported);
+                return Ok(resolved);
+            }
         }
-        let Some(daemon) = &self.daemon else {
-            return Err(Error::NotFound(format!(
-                "base image {reference} not found locally (no --oci-dir entry and no container engine socket)"
-            )));
-        };
-        let exported = daemon.export_base_image(reference, platform)?;
-        let resolved = exported.resolved.clone();
-        self.imported_images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, exported);
-        Ok(resolved)
+        if !self.always_pull
+            && let Some(store) = &self.store
+        {
+            let key = format!(
+                "{reference}\n{}/{}/{}",
+                platform.os, platform.architecture, platform.variant
+            );
+            if let Some(cached) = self
+                .imported_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return Ok(cached.resolved.clone());
+            }
+            if let Some((resolved, config, layer_files)) =
+                store.resolve_local_image(reference, platform)
+            {
+                let out = resolved.clone();
+                self.imported_images
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        key,
+                        CachedDaemonImage {
+                            resolved,
+                            config,
+                            layer_files,
+                        },
+                    );
+                return Ok(out);
+            }
+        }
+        self.registry.resolve(reference, platform)
     }
 
     fn fetch_config(&self, image: &ResolvedImage) -> Result<Vec<u8>, Error> {
@@ -1318,17 +2767,16 @@ impl ImageSource for StandaloneImageSource {
         {
             return Ok(b);
         }
-        let map = self
+        if let Some(found) = self
             .imported_images
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = map
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .find(|c| c.resolved.config_digest == image.config_digest)
         {
             return Ok(found.config.clone());
         }
-        Err(Error::NotFound(format!("config {}", image.config_digest)))
+        self.registry.fetch_config(image)
     }
 
     fn fetch_layer(
@@ -1340,7 +2788,7 @@ impl ImageSource for StandaloneImageSource {
         if let Some(dir) = &self.oci_dir
             && let Ok(blob) = Self::read_oci_blob(dir, &layer.digest)
         {
-            return copy_decompressed_layer(&layer.media_type, &blob, out);
+            return crate::registry::decompress_blob_slice(&layer.media_type, &blob, out);
         }
         let path = {
             let map = self
@@ -1356,78 +2804,37 @@ impl ImageSource for StandaloneImageSource {
             io::copy(&mut f, out)?;
             return Ok(());
         }
-        Err(Error::NotFound(format!("layer {}", layer.digest)))
+        self.registry.fetch_layer(image, layer, out)
     }
 
     fn fetch_url(&self, url: &str, out: &mut dyn Write) -> Result<HttpReply, Error> {
-        fetch_http_url(url, out)
+        self.registry.fetch_url(url, out)
     }
 }
 
-/// Fetches a plain `http://` URL (following up to 10 redirects) with zero external dependencies.
+/// Fetches an `https://` or `http://` URL (following up to 10 redirects) using
+/// the built-in pure-Rust TLS/HTTP client.
 pub fn fetch_http_url(url: &str, out: &mut dyn Write) -> Result<HttpReply, Error> {
-    let mut current = url.to_owned();
-    for _ in 0..=10 {
-        let Some(rest) = current.strip_prefix("http://") else {
-            return Err(Error::Unsupported(format!(
-                "standalone URL fetch supports http:// only ({current})"
-            )));
-        };
-        let (authority, path_part) = match rest.split_once('/') {
-            Some((a, p)) => (a, format!("/{p}")),
-            None => (rest, "/".to_owned()),
-        };
-        let host_port = if authority.contains(':') {
-            authority.to_owned()
-        } else {
-            format!("{authority}:80")
-        };
-        let mut stream = TcpStream::connect(&host_port)?;
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        write!(
-            stream,
-            "GET {path_part} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: kiri-forge/{}\r\nConnection: close\r\n\r\n",
-            env!("CARGO_PKG_VERSION")
-        )?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream);
-        let (status, headers) = read_http_headers(&mut reader)?;
-        if matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(loc) = headers.get("location")
-        {
-            current = if loc.starts_with("http://") || loc.starts_with("https://") {
-                loc.clone()
-            } else if loc.starts_with('/') {
-                format!("http://{authority}{loc}")
-            } else {
-                format!("http://{authority}/{loc}")
-            };
-            continue;
-        }
-        let last_modified = headers.get("last-modified").cloned();
-        if (200..300).contains(&status) {
-            read_http_body(&mut reader, &headers, out)?;
-        }
-        return Ok(HttpReply {
-            status,
-            last_modified,
-        });
-    }
-    Err(Error::Io(io::Error::other("stopped after 10 redirects")))
+    crate::registry::fetch_url(url, out)
 }
 
-// ---- 4. Step runners: Docker/Kiri container API runner & local subprocess runner ----
+// ---- 4. Step runners: Docker/Kiri container API runner & Linux namespace sandbox ----
 
 /// Runs `RUN` steps either via a Docker/Kiri daemon socket's `/containers/*` API
-/// or locally as a child process when no socket is used.
+/// or, when running standalone without a daemon socket, inside the self-contained
+/// Linux namespace + `pivot_root` + `overlayfs` container sandbox (`crate::sandbox`).
+///
+/// On non-Linux hosts without an active Kiri or Docker socket, `RUN` steps are
+/// cleanly refused (`Error::Refused`) and never executed on the host.
 #[derive(Debug)]
 pub struct StandaloneStepRunner {
     work: PathBuf,
     store: Arc<LocalStore>,
     daemon: Option<UnixHttpClient>,
     host: Platform,
+    shm_size: i64,
+    ssh_sockets: BTreeMap<String, PathBuf>,
+    mounts_cache: Option<PathBuf>,
     step_n: AtomicU64,
 }
 
@@ -1443,8 +2850,32 @@ impl StandaloneStepRunner {
             store,
             daemon,
             host,
+            shm_size: 0,
+            ssh_sockets: BTreeMap::new(),
+            mounts_cache: None,
             step_n: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_shm_size(mut self, shm_size: i64) -> Self {
+        self.shm_size = shm_size;
+        self
+    }
+
+    pub fn with_ssh_sockets(mut self, ssh_sockets: BTreeMap<String, PathBuf>) -> Self {
+        self.ssh_sockets = ssh_sockets;
+        self
+    }
+
+    /// Configures the persistent `mounts-cache/` directory for `RUN --mount=type=cache`.
+    pub fn with_mounts_cache(mut self, dir: PathBuf) -> Self {
+        self.mounts_cache = Some(dir);
+        self
+    }
+
+    /// Returns the persistent `mounts-cache/` directory if configured.
+    pub fn mounts_cache_dir(&self) -> Option<&Path> {
+        self.mounts_cache.as_deref()
     }
 }
 
@@ -1458,250 +2889,151 @@ impl StepRunner for StandaloneStepRunner {
         if let Some(daemon) = &self.daemon {
             return daemon.run_step_container(&self.work, &self.store, &self.host, n, step, output);
         }
-        run_local_subprocess(&self.work, &self.store, n, step, output)
-    }
-}
-
-fn unpack_layer_file(tar_path: &Path, dst_root: &Path) -> Result<(), Error> {
-    let f = File::open(tar_path)?;
-    let mut archive = tar::Archive::new(f);
-    for e in archive.entries()? {
-        let mut e = e?;
-        let raw_path = String::from_utf8_lossy(&e.path_bytes())
-            .trim_start_matches("./")
-            .trim_end_matches('/')
-            .to_owned();
-        if raw_path.is_empty() {
-            continue;
-        }
-        let (dir, name) = raw_path.rsplit_once('/').unwrap_or(("", &raw_path));
-        if name == ".wh..wh..opq" {
-            let target_dir = dst_root.join(dir);
-            if let Ok(rd) = fs::read_dir(&target_dir) {
-                for child in rd.flatten() {
-                    let p = child.path();
-                    if p.is_dir() {
-                        fs::remove_dir_all(p)?;
-                    } else {
-                        fs::remove_file(p)?;
-                    }
-                }
-            }
-        } else if let Some(gone) = name.strip_prefix(".wh.") {
-            let p = dst_root.join(dir).join(gone);
-            match fs::symlink_metadata(&p) {
-                Ok(m) if m.is_dir() => fs::remove_dir_all(p)?,
-                Ok(_) => fs::remove_file(p)?,
-                Err(_) => {}
-            }
-        } else {
-            e.unpack_in(dst_root)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    kind: u32,
-    size: u64,
-    mtime: (i64, i64),
-    mode: u32,
-    link: Option<PathBuf>,
-}
-
-fn snapshot_tree(
-    root: &Path,
-    rel: &str,
-    out: &mut BTreeMap<String, FileStamp>,
-) -> Result<(), Error> {
-    for e in fs::read_dir(root.join(rel))? {
-        let e = e?;
-        let name = e
-            .file_name()
-            .into_string()
-            .map_err(|_| Error::Unsupported("non-UTF-8 name".into()))?;
-        let path = if rel.is_empty() {
-            name
-        } else {
-            format!("{rel}/{name}")
-        };
-        let m = fs::symlink_metadata(e.path())?;
-        let link = m
-            .file_type()
-            .is_symlink()
-            .then(|| fs::read_link(e.path()))
-            .transpose()?;
-        out.insert(
-            path.clone(),
-            FileStamp {
-                kind: m.mode() & 0o170000,
-                size: m.len(),
-                mtime: (m.mtime(), m.mtime_nsec()),
-                mode: m.mode(),
-                link,
-            },
-        );
-        if m.is_dir() {
-            snapshot_tree(root, &path, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_up_entry(root: &Path, upper: &Path, path: &str) -> Result<(), Error> {
-    let (src, dst) = (root.join(path), upper.join(path));
-    if let Some(parent) = Path::new(path)
-        .parent()
-        .and_then(Path::to_str)
-        .filter(|p| !p.is_empty())
-        && !upper.join(parent).exists()
-    {
-        copy_up_entry(root, upper, parent)?;
-    }
-    let m = fs::symlink_metadata(&src)?;
-    if m.is_dir() {
-        fs::create_dir_all(&dst)?;
-    } else if m.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
-        return Ok(());
-    } else {
-        fs::copy(&src, &dst)?;
-    }
-    fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
-    Ok(())
-}
-
-fn run_local_subprocess(
-    work: &Path,
-    store: &LocalStore,
-    n: u64,
-    step: StepRequest,
-    output: &mut dyn FnMut(Stream, &[u8]),
-) -> Result<StepOutcome, Error> {
-    let base = work.join(format!("local-step-{n}"));
-    let (root, upper) = (base.join("root"), base.join("upper"));
-    fs::create_dir_all(&root)?;
-    for l in &step.root_layers {
-        let p = store
-            .layer_file(l)
-            .ok_or_else(|| Error::NotFound(format!("layer {}", l.0)))?;
-        unpack_layer_file(&p, &root)?;
-    }
-    let mut before = BTreeMap::new();
-    snapshot_tree(&root, "", &mut before)?;
-
-    let cwd = root.join(step.workdir.trim_start_matches('/'));
-    fs::create_dir_all(&cwd)?;
-    let (prog, args) = step
-        .argv
-        .split_first()
-        .ok_or_else(|| Error::Refused("empty step argv".into()))?;
-    let mut child = Command::new(prog)
-        .args(args)
-        .env_clear()
-        .envs(step.env.iter().filter_map(|kv| kv.split_once('=')))
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let pid = child.id();
-    let cancel = step.cancel.clone();
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done_k = Arc::clone(&done);
-    let killer = std::thread::spawn(move || {
-        while !done_k.load(Ordering::Relaxed) {
-            if cancel.is_cancelled() {
-                // SAFETY: `pid` is our un-reaped child process until `done` is set before `wait()`.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    });
-
-    let (tx, rx) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(k) = stdout.read(&mut buf) {
-                if k == 0 || tx.send((Stream::Stdout, buf[..k].to_vec())).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(k) = stderr.read(&mut buf) {
-                if k == 0 || tx.send((Stream::Stderr, buf[..k].to_vec())).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    drop(tx);
-    for (s, bytes) in rx {
-        output(s, &bytes);
-    }
-    done.store(true, Ordering::Relaxed);
-    let _ = killer.join();
-
-    let status = child.wait()?;
-    let exit_code = status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(9));
-    if exit_code != 0 {
-        let _ = fs::remove_dir_all(&base);
-        return Ok(StepOutcome {
-            exit_code,
-            changes: None,
-            failure: None,
-        });
-    }
-
-    let mut after = BTreeMap::new();
-    snapshot_tree(&root, "", &mut after)?;
-    fs::create_dir_all(&upper)?;
-    for (path, stamp) in &after {
-        if before.get(path) != Some(stamp) {
-            copy_up_entry(&root, &upper, path)?;
-        }
-    }
-    let mut removed: Vec<String> = Vec::new();
-    for path in before.keys().filter(|p| !after.contains_key(*p)) {
-        if removed.iter().any(|r| path.starts_with(&format!("{r}/"))) {
-            continue;
-        }
-        if let Some(parent) = Path::new(path)
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|p| !p.is_empty())
-            && !upper.join(parent).exists()
+        #[cfg(target_os = "linux")]
         {
-            copy_up_entry(&root, &upper, parent)?;
+            crate::sandbox::run_step(
+                crate::sandbox::SandboxStepEnv {
+                    work: &self.work,
+                    store: &self.store,
+                    seq: n,
+                    shm_size: self.shm_size,
+                    ssh_sockets: &self.ssh_sockets,
+                    mounts_cache_dir: self.mounts_cache.as_deref(),
+                },
+                step,
+                output,
+            )
         }
-        removed.push(path.clone());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                &self.shm_size,
+                &self.ssh_sockets,
+                &self.mounts_cache,
+                n,
+                step,
+                output,
+            );
+            Err(Error::Refused(
+                "running RUN steps without a Kiri or Docker engine requires Linux namespaces"
+                    .into(),
+            ))
+        }
     }
-    let upper_out = base.with_extension("upper");
-    fs::rename(&upper, &upper_out)?;
-    let _ = fs::remove_dir_all(&base);
-    Ok(StepOutcome {
-        exit_code: 0,
-        changes: Some(WritableFolder {
-            path: upper_out,
-            removals: Removals::Listed {
-                removed,
-                opaque: Vec::new(),
-            },
-        }),
-        failure: None,
-    })
+
+    fn platforms(&self) -> Vec<Platform> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.daemon.is_none() {
+                return linux_binfmt_platforms();
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// Parses a `/proc/sys/fs/binfmt_misc/<entry>` descriptor, returning the target
+/// [`Platform`] only when the entry is enabled, carries the `F` (`fix-binary`) flag
+/// required after `pivot_root`, and matches a known multi-arch ELF binary format.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_binfmt_platform(entry_name: &str, content: &str) -> Option<Platform> {
+    let mut enabled = false;
+    let mut has_fix_binary = false;
+    let mut magic_hex = None;
+    let mut interp_name = None;
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t == "enabled" {
+            enabled = true;
+        } else if let Some(flags) = t.strip_prefix("flags:") {
+            has_fix_binary = flags.trim().contains('F');
+        } else if let Some(m) = t.strip_prefix("magic ") {
+            magic_hex = Some(m.trim().to_ascii_lowercase());
+        } else if let Some(ip) = t.strip_prefix("interpreter ")
+            && let Some(base) = Path::new(ip.trim()).file_name().and_then(|s| s.to_str())
+        {
+            interp_name = Some(base.to_owned());
+        }
+    }
+    if !enabled || !has_fix_binary {
+        return None;
+    }
+
+    if let Some(hex) = magic_hex.as_deref()
+        && hex.starts_with("7f454c46")
+        && hex.len() >= 40
+    {
+        let ei_class = &hex[8..10];
+        let ei_data = &hex[10..12];
+        let em = &hex[36..40];
+        let matched = match (ei_class, ei_data, em) {
+            ("02", "01", "3e00") => Some(("amd64", "")),
+            ("02", "01", "b700") => Some(("arm64", "")),
+            ("01", "01", "2800") => Some(("arm", "v7")),
+            ("02", "01", "f300") => Some(("riscv64", "")),
+            ("02", "01", "1500") => Some(("ppc64le", "")),
+            ("02", "02", "0016") => Some(("s390x", "")),
+            _ => None,
+        };
+        if let Some((arch, var)) = matched {
+            return Some(Platform {
+                os: "linux".into(),
+                architecture: arch.into(),
+                variant: var.into(),
+            });
+        }
+    }
+
+    let match_name = |raw: &str| -> Option<Platform> {
+        let lower = raw.to_ascii_lowercase();
+        let trimmed = lower
+            .strip_suffix("-static")
+            .unwrap_or(&lower);
+        let arch = trimmed
+            .strip_prefix("qemu-")
+            .or_else(|| trimmed.strip_prefix("binfmt-"))
+            .unwrap_or(trimmed);
+        let (a, v) = match arch {
+            "x86_64" | "amd64" | "rosetta" => ("amd64", ""),
+            "aarch64" | "arm64" => ("arm64", ""),
+            "arm" | "armv7" | "armv7l" | "armhf" => ("arm", "v7"),
+            "riscv64" => ("riscv64", ""),
+            "ppc64le" => ("ppc64le", ""),
+            "s390x" => ("s390x", ""),
+            _ => return None,
+        };
+        Some(Platform {
+            os: "linux".into(),
+            architecture: a.into(),
+            variant: v.into(),
+        })
+    };
+
+    match_name(entry_name).or_else(|| interp_name.as_deref().and_then(match_name))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_binfmt_platforms() -> Vec<Platform> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc/sys/fs/binfmt_misc") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "register" | "status") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Some(p) = parse_binfmt_platform(&name, &content)
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
 }
 
 // ---- 5. Unix Socket HTTP/1.1 Client for Kiri & Docker Engine ----
@@ -2294,31 +3626,7 @@ impl UnixHttpClient {
     /// Opens an SSH agent forwarding session on Kiri's `/kiri/build/ssh` endpoint
     /// for `--ssh` socket specs (`default` or `id=/path/to/agent.sock`).
     pub fn open_ssh_session(&self, specs: &[(String, Vec<PathBuf>)]) -> Result<String, String> {
-        let auth_sock = std::env::var("SSH_AUTH_SOCK").ok();
-        let mut sockets: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for (id, paths) in specs {
-            if paths.is_empty() {
-                let s = auth_sock
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        "invalid empty ssh agent socket: make sure SSH_AUTH_SOCK is set".to_owned()
-                    })?;
-                sockets.insert(id.clone(), PathBuf::from(s));
-            } else if paths.len() == 1 {
-                let m = fs::metadata(&paths[0])
-                    .map_err(|e| format!("failed to stat {}: {e}", paths[0].display()))?;
-                if !m.file_type().is_socket() {
-                    return Err(format!(
-                        "{}: standalone ssh forwarding requires an SSH agent socket",
-                        paths[0].display()
-                    ));
-                }
-                sockets.insert(id.clone(), paths[0].clone());
-            } else {
-                return Err("a socket path can not be combined with other paths".into());
-            }
-        }
+        let sockets = resolve_ssh_specs(specs)?;
 
         let mut s = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
         let body = json!({ "ids": sockets.keys().collect::<Vec<_>>() }).to_string();
@@ -2343,6 +3651,48 @@ impl UnixHttpClient {
             .map_err(|e| e.to_string())?;
         Ok(token)
     }
+}
+
+/// Resolves `--ssh` specs (`default` or `id=/path/to/agent.sock`) into validated
+/// local Unix domain socket paths.
+pub fn resolve_ssh_specs(
+    specs: &[(String, Vec<PathBuf>)],
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let auth_sock = std::env::var("SSH_AUTH_SOCK").ok();
+    let mut sockets: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (id, paths) in specs {
+        if paths.is_empty() {
+            let s = auth_sock
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "invalid empty ssh agent socket: make sure SSH_AUTH_SOCK is set".to_owned()
+                })?;
+            let p = PathBuf::from(s);
+            let m = fs::metadata(&p)
+                .map_err(|e| format!("failed to stat {}: {e}", p.display()))?;
+            if !m.file_type().is_socket() {
+                return Err(format!(
+                    "{}: standalone ssh forwarding requires an SSH agent socket",
+                    p.display()
+                ));
+            }
+            sockets.insert(id.clone(), p);
+        } else if paths.len() == 1 {
+            let m = fs::metadata(&paths[0])
+                .map_err(|e| format!("failed to stat {}: {e}", paths[0].display()))?;
+            if !m.file_type().is_socket() {
+                return Err(format!(
+                    "{}: standalone ssh forwarding requires an SSH agent socket",
+                    paths[0].display()
+                ));
+            }
+            sockets.insert(id.clone(), paths[0].clone());
+        } else {
+            return Err("a socket path can not be combined with other paths".into());
+        }
+    }
+    Ok(sockets)
 }
 
 fn serve_ssh_session(mut r: impl BufRead, s: UnixStream, sockets: &BTreeMap<String, PathBuf>) {
@@ -2537,4 +3887,251 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "kf-st-test-{name}-{}-{}",
+                std::process::id(),
+                crate::private::random_hex(4)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn minimal_tar(path: &str, data: &[u8]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_size(data.len() as u64);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, path, data).unwrap();
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn parse_binfmt_platform_requires_enabled_and_fix_binary_flag() {
+        let arm64_magic =
+            "7f454c460201010000000000000000000200b700";
+        let valid_qemu = format!(
+            "enabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: OCF\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert_eq!(
+            parse_binfmt_platform("qemu-aarch64", &valid_qemu).map(|p| (p.os, p.architecture, p.variant)),
+            Some(("linux".into(), "arm64".into(), String::new()))
+        );
+
+        // Missing 'F' flag must be rejected (`OC` cannot run inside `pivot_root` chroot without binary in rootfs, H6).
+        let no_f = format!(
+            "enabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: OC\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert!(parse_binfmt_platform("qemu-aarch64", &no_f).is_none());
+
+        // Disabled entry with F flag must be rejected (H6).
+        let disabled = format!(
+            "disabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: F\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert!(parse_binfmt_platform("qemu-aarch64", &disabled).is_none());
+
+        // Rosetta / binfmt-* names + ELF magic detection (H6).
+        let rosetta = format!(
+            "enabled\ninterpreter /run/rosetta/rosetta\nflags: PF\noffset 0\nmagic {arm64_magic}\n"
+        );
+        assert_eq!(
+            parse_binfmt_platform("rosetta", &rosetta).map(|p| p.architecture),
+            Some("arm64".into())
+        );
+
+        let riscv = "enabled\ninterpreter /usr/bin/qemu-riscv64\nflags: F\noffset 0\nmagic 7f454c46\n";
+        assert_eq!(
+            parse_binfmt_platform("binfmt-riscv64", riscv).map(|p| p.architecture),
+            Some("riscv64".into())
+        );
+
+        let arm_magic = "7f454c4601010100000000000000000002002800";
+        let arm_custom = format!(
+            "enabled\ninterpreter /custom/emulator\nflags: F\noffset 0\nmagic {arm_magic}\n"
+        );
+        assert_eq!(
+            parse_binfmt_platform("custom-arm", &arm_custom).map(|p| (p.architecture, p.variant)),
+            Some(("arm".into(), "v7".into()))
+        );
+    }
+
+    #[test]
+    fn local_store_open_enforces_0700_permissions() {
+        let dir = TempDir::new("m1-perms");
+        let root = dir.0.join("store");
+        let _store = LocalStore::open(&root).unwrap();
+        for sub in [
+            "",
+            "layers",
+            "unpacked",
+            "images",
+            "refs",
+            "tmp",
+            "sandboxes",
+        ] {
+            let p = if sub.is_empty() {
+                root.clone()
+            } else {
+                root.join(sub)
+            };
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 on {}", p.display());
+        }
+        // Loose existing optional dirs are hardened back to 0700 on reopen (M1).
+        for opt in ["compressed", "registry-cache", "indexes"] {
+            let p = root.join(opt);
+            fs::create_dir_all(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _reopened = LocalStore::open(&root).unwrap();
+        for opt in ["compressed", "registry-cache", "indexes"] {
+            let mode = fs::metadata(root.join(opt)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 after reopen on {opt}");
+        }
+    }
+
+    #[test]
+    fn local_store_ephemeral_layer_flag_and_concurrent_flush_merge() {
+        let dir = TempDir::new("m2-m3");
+        let store_path = dir.0.join("store");
+        let s1 = LocalStore::open(&store_path).unwrap();
+        let s2 = LocalStore::open(&store_path).unwrap();
+
+        let tar1 = minimal_tar("one.txt", b"one");
+        let d1 = Digest::of(&tar1);
+        s1.import_layer(&d1, &mut |out| {
+            out.write_all(&tar1)?;
+            Ok(())
+        })
+        .unwrap();
+        s1.flush().unwrap();
+
+        let tar2 = minimal_tar("two.txt", b"two");
+        let d2 = Digest::of(&tar2);
+        s2.import_layer(&d2, &mut |out| {
+            out.write_all(&tar2)?;
+            Ok(())
+        })
+        .unwrap();
+        s2.flush().unwrap();
+
+        // Opening a fresh store sees layers flushed by BOTH concurrent instances (M3).
+        let s3 = LocalStore::open(&store_path).unwrap();
+        let l1 = s3.find_layer(&d1).unwrap().unwrap();
+        assert!(s3.find_layer(&d2).unwrap().is_some());
+        assert!(!s3.is_ephemeral_layer(&l1));
+
+        // Ephemeral step layer mode marks the layer as ephemeral (M2).
+        #[cfg(target_os = "linux")]
+        {
+            let eph_dir = dir.0.join("eph-upper");
+            fs::create_dir_all(&eph_dir).unwrap();
+            fs::write(eph_dir.join("ephemeral.txt"), b"scratch").unwrap();
+            let eph_new = s3
+                .take_step_layer_mode(
+                    WritableFolder {
+                        path: eph_dir,
+                        removals: Removals::Listed {
+                            removed: Vec::new(),
+                            opaque: Vec::new(),
+                        },
+                    },
+                    &[],
+                    StepLayerMode::Ephemeral,
+                )
+                .unwrap();
+            assert!(s3.is_ephemeral_layer(&eph_new.id));
+        }
+    }
+
+    #[test]
+    fn sweep_stale_sandboxes_respects_flock() {
+        let dir = TempDir::new("m3-flock");
+        let sb_root = dir.0.join("sandboxes");
+        fs::create_dir_all(&sb_root).unwrap();
+
+        // Active sandbox with synthetic non-existent PID `999999` MUST be preserved while flock is held.
+        let active_dir = sb_root.join("step-999999-1");
+        fs::create_dir_all(&active_dir).unwrap();
+        let active_lock_path = sb_root.join("step-999999-1.lock");
+        let active_lock = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&active_lock_path)
+            .unwrap();
+        // SAFETY: valid open file descriptor.
+        assert_eq!(
+            unsafe { libc::flock(active_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        // Dead sandbox whose lock is NOT held MUST be removed cleanly.
+        let dead_dir = sb_root.join("step-999999-2");
+        fs::create_dir_all(&dead_dir).unwrap();
+        fs::write(dead_dir.join("leftover"), b"x").unwrap();
+        let dead_lock_path = sb_root.join("step-999999-2.lock");
+        File::create(&dead_lock_path).unwrap();
+
+        sweep_stale_sandboxes(&sb_root, "step-");
+        assert!(
+            active_dir.exists(),
+            "held flock must protect active sandbox dir even with un-reused/synthetic PID"
+        );
+        assert!(!dead_dir.exists(), "unlocked stale sandbox dir must be removed");
+        assert!(!dead_lock_path.exists());
+        drop(active_lock);
+    }
+
+    #[test]
+    fn export_oci_dir_hardlinks_layers_without_copy() {
+        let dir = TempDir::new("h10e-hardlink");
+        let store = LocalStore::open(&dir.0.join("store")).unwrap();
+        let tar_bytes = minimal_tar("payload.txt", b"zero-copy-hardlink");
+        let diff_id = Digest::of(&tar_bytes);
+        let lid = store
+            .import_layer(&diff_id, &mut |out| {
+                out.write_all(&tar_bytes)?;
+                Ok(())
+            })
+            .unwrap();
+        let cfg = serde_json::to_vec(&json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "rootfs": { "type": "layers", "diff_ids": [diff_id.as_str()] }
+        }))
+        .unwrap();
+        let img_id = store
+            .record_image(ImageRecord {
+                config: cfg,
+                layers: vec![lid.clone()],
+                names: vec!["hl:test".into()],
+            })
+            .unwrap();
+
+        let oci_out = dir.0.join("oci-out");
+        export_oci_dir(&store, &img_id, &oci_out).unwrap();
+        let src_meta = fs::metadata(store.layer_file(&lid).unwrap()).unwrap();
+        let dst_meta = fs::metadata(oci_out.join("blobs/sha256").join(diff_id.hex())).unwrap();
+        assert_eq!(src_meta.ino(), dst_meta.ino(), "expected hardlink to share inode");
+        assert!(dst_meta.nlink() >= 2);
+    }
 }

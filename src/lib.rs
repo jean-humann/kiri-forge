@@ -9,6 +9,7 @@
 pub mod admit;
 pub mod build;
 pub mod cache;
+pub mod cache_export;
 pub mod context;
 // The code that reads what a client sends: no unwrap, expect or panic
 // outside tests (a constant pattern's compile is allowed where it is).
@@ -32,9 +33,12 @@ pub mod isolate;
 pub mod layertar;
 pub mod ports;
 mod private;
+pub mod registry;
 pub mod rpc;
+pub mod sandbox;
 pub mod splice;
 pub mod standalone;
+pub mod store_gc;
 pub mod timing;
 pub mod walksum;
 pub mod worker;
