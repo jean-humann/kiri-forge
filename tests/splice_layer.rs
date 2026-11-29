@@ -7,9 +7,12 @@ mod support;
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use kiri_forge::context::{Control, FilterOpt, Kind, walk};
-use kiri_forge::ports::{Content, CopyEntry, CopyKind, CopyLayer, Digest, Error};
+use kiri_forge::ports::{Content, CopyEntry, CopyKind, CopyLayer, Digest, Error, LayerId};
+use kiri_forge::splice::{Bodies, Spliced};
 use support::TempDir;
 use support::store::DirStore;
 
@@ -248,4 +251,273 @@ fn a_layer_written_from_runs_is_the_whole_layer_and_its_delta_the_same() {
     fs::set_permissions(&tar, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&tar, data).unwrap();
     assert!(matches!(c.spliced.copy_layer_runs(&after, Some((&first.id, &bodies)), &runs), Err(Error::Mismatch(_))));
+}
+
+/// Runs `f` on a thread of its own and fails the test when it has not
+/// finished within `secs`: a splice that loops is a failed test, not a
+/// hung run.
+fn within<T: Send + 'static>(secs: u64, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(v) => v,
+        Err(RecvTimeoutError::Timeout) => panic!("{what} did not finish within {secs} s"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what} failed (its panic is above)"),
+    }
+}
+
+/// `n` bytes no two calls with another `seed` share: a file no other
+/// body of the layer is the same as.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// The layer of a context as it was, written by the store that writes the
+/// next one from it: the previous layer of a rebuild.
+struct First {
+    store: DirStore,
+    layer: CopyLayer,
+    id: LayerId,
+    bodies: Bodies,
+}
+
+fn first_build(dir: &Path, ctx: &Path) -> First {
+    let store = DirStore::open(&dir.join("spliced")).unwrap();
+    let layer = copy_layer(ctx);
+    let (made, bodies, _) = store.copy_layer_spliced(layer.clone(), None).unwrap();
+    First { store, layer, id: made.id, bodies }
+}
+
+/// The layer of `after` written from `first` with the runs of entries
+/// they share is the full layer of `after`, byte for byte, with the same
+/// record and delta; what the splice did.
+fn splice_matches_full(dir: &Path, first: &First, after: &CopyLayer) -> Spliced {
+    let full = DirStore::open(&dir.join("full")).unwrap();
+    let runs = runs_of(&first.layer, after);
+    assert!(!runs.is_empty());
+    let (from_runs, run_bodies, s) = first.store.copy_layer_runs(after, Some((&first.id, &first.bodies)), &runs).unwrap();
+    let (whole, whole_bodies, _) = full.copy_layer_spliced(after.clone(), None).unwrap();
+    assert!(first.store.layer_bytes(&from_runs.id) == full.layer_bytes(&whole.id), "the spliced layer is not the full layer's bytes");
+    assert_eq!(from_runs.id, whole.id);
+    assert_eq!(run_bodies, whole_bodies, "the same record");
+    assert_eq!(kiri_forge::splice::delta_runs(&first.bodies, &run_bodies, &runs), kiri_forge::splice::delta(&first.bodies, &whole_bodies));
+    s
+}
+
+/// The reported hang: `COPY . .` of a context with an unchanged file of
+/// 4 MiB or more, built again after a small file changed. The big file's
+/// entry is carried over in a run bigger than the piece a run is read in;
+/// it used to read the same 4 MiB again forever.
+#[test]
+fn a_run_holding_a_file_of_4_mib_or_more_is_carried_over() {
+    within(120, "the rebuild after a small edit", || {
+        let dir = TempDir::new("splice-big");
+        let ctx = dir.path().join("ctx");
+        write(&ctx.join("Dockerfile"), b"FROM scratch\nCOPY . .\n");
+        write(&ctx.join("a.txt"), b"a\n");
+        write(&ctx.join("big.bin"), &noise(6_000_000, 1));
+        write(&ctx.join("exact.bin"), &noise(4 << 20, 2));
+        write(&ctx.join("z.txt"), b"z\n");
+        let first = first_build(dir.path(), &ctx);
+        write(&ctx.join("a.txt"), b"a\nanother line\n");
+        let s = splice_matches_full(dir.path(), &first, &copy_layer(&ctx));
+        assert_eq!(s.read, 1, "only the edited file is read: {s:?}");
+        assert!(s.carried >= 3, "the big files and z.txt are carried over: {s:?}");
+    });
+}
+
+/// The piece of the previous tar a splice holds at once.
+const CHUNK: usize = 4 << 20;
+
+/// Writes `data` over a layer file of `store`, as a bad disk would.
+fn overwrite_layer(store: &DirStore, id: &LayerId, data: &[u8]) {
+    let path = store.layer_path_of(id);
+    let mode = fs::metadata(&path).unwrap().mode();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, data).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A body bigger than the piece, taken from the previous layer by its
+/// sha256 (no runs: a layer written from the previous one's bodies) is
+/// copied in pieces in one pass, and the layer is the full layer's bytes.
+/// When the previous layer's copy is damaged past its first piece, some
+/// of it is written before that is found: the layer fails with a
+/// mismatch and nothing of it is kept (the driver then writes it without
+/// the previous layer). A previous layer too short to hold the body is
+/// found before any of it is written, and the file is read instead.
+#[test]
+fn a_big_body_taken_by_its_sha256_is_copied_in_pieces_or_fails_the_layer_when_damaged() {
+    within(120, "the rebuild from bodies", || {
+        let dir = TempDir::new("splice-big-body");
+        let ctx = dir.path().join("ctx");
+        let big = noise(3 * CHUNK + 777, 3);
+        write(&ctx.join("a.txt"), b"a\n");
+        write(&ctx.join("big.bin"), &big);
+        let first = first_build(dir.path(), &ctx);
+        write(&ctx.join("a.txt"), b"a, edited\n");
+        let layer = copy_layer(&ctx);
+        let full = DirStore::open(&dir.path().join("full")).unwrap();
+        let (whole, whole_bodies, _) = full.copy_layer_spliced(layer.clone(), None).unwrap();
+        let (spl, spl_bodies, s) = first.store.copy_layer_spliced(layer.clone(), Some((&first.id, &first.bodies))).unwrap();
+        assert!(first.store.layer_bytes(&spl.id) == full.layer_bytes(&whole.id), "the spliced layer is not the full layer's bytes");
+        assert_eq!(spl.id, whole.id);
+        assert_eq!(spl_bodies, whole_bodies);
+        assert_eq!((s.reused, s.read), (1, 1), "{s:?}");
+
+        let tar = first.store.layer_bytes(&first.id);
+        let at = tar.windows(64).position(|w| w == &big[..64]).unwrap();
+        let mut damaged = tar.clone();
+        damaged[at + 2 * CHUNK + 5] ^= 1;
+        overwrite_layer(&first.store, &first.id, &damaged);
+        let r = first.store.copy_layer_spliced(layer.clone(), Some((&first.id, &first.bodies)));
+        assert!(matches!(r, Err(Error::Mismatch(_))), "a damaged big body: {:?}", r.map(|_| ()));
+        let count = |d: &str| fs::read_dir(dir.path().join("spliced").join(d)).unwrap().count();
+        assert_eq!((count("tmp"), count("layers")), (0, 2), "nothing of the refused layer is kept");
+
+        overwrite_layer(&first.store, &first.id, &tar[..at + 2 * CHUNK]);
+        let (again, _, s) = first.store.copy_layer_spliced(layer, Some((&first.id, &first.bodies))).unwrap();
+        assert_eq!(again.id, whole.id);
+        assert_eq!((s.reused, s.read), (0, 2), "the body past the short layer's end is read from the context: {s:?}");
+    });
+}
+
+/// A context in segments, each a file edited before the rebuild and then
+/// the files of one run (`(name, size)`), so that each run starts at an
+/// entry of its own choosing and its pieces fall where the sizes put
+/// them. Names keep the segments and their files in order.
+fn segmented(ctx: &Path, segments: &[Vec<(String, usize)>]) {
+    for (i, files) in segments.iter().enumerate() {
+        write(&ctx.join(format!("s{i:02}-000-edit.txt")), format!("before {i}\n").as_bytes());
+        for (k, (name, n)) in files.iter().enumerate() {
+            write(&ctx.join(format!("s{i:02}-{:03}-{name}", k + 1)), &noise(*n, (i * 1000 + k) as u64 + 7));
+        }
+    }
+}
+
+fn edit_segments(ctx: &Path, segments: &[Vec<(String, usize)>]) {
+    for i in 0..segments.len() {
+        write(&ctx.join(format!("s{i:02}-000-edit.txt")), format!("after {i}, edited\n").as_bytes());
+    }
+}
+
+/// Entries around the size of the piece a run is read in, each at the
+/// start of a run: bodies of a piece less a byte, a piece, a piece and a
+/// byte, two pieces, three and some; whole entries (a 512-byte header,
+/// the body, its padding) of a piece less a block, a piece, a piece and
+/// a block; three-block headers (a PAX path) that a piece's end falls
+/// before, after the first and after the second block of, and after;
+/// one such header with a big body; and one big entry among many small
+/// ones. Carried over, every run is the full layer's bytes.
+#[test]
+fn runs_of_entries_around_the_piece_size_are_the_full_layer() {
+    within(600, "the rebuild", || {
+        let dir = TempDir::new("splice-pieces");
+        let ctx = dir.path().join("ctx");
+        let long = "n".repeat(120);
+        let mut segments: Vec<Vec<(String, usize)>> = Vec::new();
+        for n in [CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 3 * CHUNK + 777] {
+            segments.push(vec![("big".into(), n), ("after".into(), 100)]);
+        }
+        for n in [CHUNK - 1024, CHUNK - 512, CHUNK - 511] {
+            segments.push(vec![("entry".into(), n), ("after".into(), 100)]);
+        }
+        for j in 0..4 {
+            segments.push(vec![("filler".into(), CHUNK - 512 * (j + 1)), (long.clone(), 1000), ("after".into(), 100)]);
+        }
+        segments.push(vec![("filler".into(), CHUNK - 1024), (long.clone(), 2 * CHUNK + 5), ("after".into(), 0)]);
+        let mut many: Vec<(String, usize)> = (0..150).map(|i| (format!("small-{i:03}"), (i * 37) % 3000)).collect();
+        many.push(("big".into(), 3 * CHUNK + 333));
+        many.extend((0..150).map(|i| (format!("small-{i:03}"), (i * 53) % 3000)));
+        segments.push(many);
+        segmented(&ctx, &segments);
+        let first = first_build(dir.path(), &ctx);
+        edit_segments(&ctx, &segments);
+        let s = splice_matches_full(dir.path(), &first, &copy_layer(&ctx));
+        let files: usize = segments.iter().map(Vec::len).sum();
+        assert_eq!(s.read, segments.len() as u64, "only the edited files are read: {s:?}");
+        assert_eq!(s.carried, files as u64 + 1, "every other entry is carried over: {s:?}");
+    });
+}
+
+/// A run whose previous bytes are not the recorded ones fails the layer
+/// (the driver then writes it whole), wherever the damage is in a big
+/// entry: in a header block before a piece's end or after it, deep in a
+/// body, in the padding after it; and so does a previous layer cut short
+/// inside one.
+#[test]
+fn a_damaged_or_short_previous_layer_fails_a_run_of_big_entries() {
+    within(300, "the rebuilds", || {
+        let dir = TempDir::new("splice-pieces-damaged");
+        let ctx = dir.path().join("ctx");
+        let long = "n".repeat(120);
+        // The long name's three header blocks start two blocks before
+        // the first piece's end; its body runs over three more pieces.
+        let segments = vec![vec![("filler".into(), CHUNK - 1536), (long.clone(), 2 * CHUNK + 5), ("after".into(), 10)]];
+        segmented(&ctx, &segments);
+        let first = first_build(dir.path(), &ctx);
+        edit_segments(&ctx, &segments);
+        let after = copy_layer(&ctx);
+        let runs = runs_of(&first.layer, &after);
+        let tar = first.store.layer_bytes(&first.id);
+        // The long name's header: a PAX header block, the PAX block
+        // naming the file, then the main header; then the body.
+        let path = format!("path=src/s00-002-{long}");
+        let h = tar.windows(path.len()).position(|w| w == path.as_bytes()).unwrap() / 512 * 512 - 512;
+        let lo = h - (CHUNK - 1024);
+        assert_eq!((lo % 512, &tar[lo..lo + 20]), (0, &b"src/s00-001-filler\0\0"[..]), "where the run starts");
+        for (what, at) in [
+            ("the PAX header block", h + 100),
+            ("the PAX block naming the file", h + 512 + 20),
+            ("the main header, past the first piece", h + 1024 + 100),
+            ("the body, three pieces on", h + 1536 + 2 * CHUNK),
+            ("the padding after the body", h + 1536 + 2 * CHUNK + 100),
+        ] {
+            let mut damaged = tar.clone();
+            damaged[at] ^= 1;
+            overwrite_layer(&first.store, &first.id, &damaged);
+            let r = first.store.copy_layer_runs(&after, Some((&first.id, &first.bodies)), &runs);
+            assert!(matches!(r, Err(Error::Mismatch(_))), "a damaged byte in {what}: {:?}", r.map(|_| ()));
+        }
+        overwrite_layer(&first.store, &first.id, &tar[..h + 1536 + CHUNK + 3]);
+        let r = first.store.copy_layer_runs(&after, Some((&first.id, &first.bodies)), &runs);
+        assert!(matches!(r, Err(Error::Mismatch(_))), "a previous layer cut short in a body: {:?}", r.map(|_| ()));
+        overwrite_layer(&first.store, &first.id, &tar);
+        splice_matches_full(dir.path(), &first, &after);
+    });
+}
+
+/// Every other file edited: as many runs as edits, and enough files to
+/// read that they are read ahead. Each edited file is taken from those
+/// read ahead (a wrong list of files to read ahead leaves the writer
+/// reading them itself), the files the runs carry over are not read, and
+/// the layer is the full layer's bytes.
+#[test]
+fn many_runs_between_files_read_ahead_are_the_full_layer() {
+    within(120, "the rebuild", || {
+        let dir = TempDir::new("splice-many-runs");
+        let ctx = dir.path().join("ctx");
+        for i in 0..80 {
+            write(&ctx.join(format!("f{i:03}.txt")), format!("file {i}\n").repeat(i + 1).as_bytes());
+        }
+        let first = first_build(dir.path(), &ctx);
+        for i in (0..80).step_by(2) {
+            write(&ctx.join(format!("f{i:03}.txt")), format!("file {i}, edited\n").as_bytes());
+        }
+        let after = copy_layer(&ctx);
+        assert_eq!(runs_of(&first.layer, &after).len(), 41);
+        let s = splice_matches_full(dir.path(), &first, &after);
+        assert_eq!((s.read, s.ahead, s.carried), (40, 40, 41), "{s:?}");
+    });
 }

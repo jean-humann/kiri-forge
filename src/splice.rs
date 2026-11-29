@@ -266,7 +266,11 @@ impl Bodies {
     pub(crate) fn decode(data: &[u8]) -> Option<Bodies> {
         let mut r = Reader(data);
         let n = r.u64()?;
-        let mut entries = Vec::with_capacity(n.min(1 << 24) as usize);
+        // Each entry takes at least 4 (path len) + 1 + 32 + 32 + 24 = 93
+        // bytes, plus 8 at the end: bound the reserve by the input's length.
+        let max_entries = r.0.len().checked_sub(8)? / 93;
+        let cap = usize::try_from(n).ok().filter(|&n| n <= max_entries)?;
+        let mut entries = Vec::with_capacity(cap.min(1 << 24));
         for _ in 0..n {
             let path = r.bytes()?.into();
             let kind = r.take(1)?[0];
@@ -315,6 +319,9 @@ pub struct Spliced {
     pub carried: u64,
     /// Bodies taken from the bytes the key's read kept ([`crate::held`]).
     pub held: u64,
+    /// Of `read`, the files taken from those read ahead of the writer
+    /// ([`write_entries`]).
+    pub ahead: u64,
 }
 
 /// A tar being written, with bodies taken from a previous layer where it
@@ -335,6 +342,11 @@ pub struct Splicer<'a> {
 
 /// How much of the previous tar one read takes.
 const WINDOW: usize = 1 << 20;
+
+/// The most of the previous tar held at once to copy a run of entries
+/// ([`Splicer::copy_run`]) or one body bigger than this: an entry of any
+/// size is copied in pieces of at most this many bytes.
+const CHUNK: usize = 4 << 20;
 
 impl std::fmt::Debug for Splicer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -417,86 +429,100 @@ impl<'a> Splicer<'a> {
     /// tar as they are (headers, bodies and padding): the entries the
     /// caller found unchanged. Each entry's header and body are checked
     /// against the sha256s recorded when they were written, as a body
-    /// taken from the previous layer always is; a mismatch fails the
-    /// layer (the caller then writes it whole).
+    /// taken from the previous layer always is, and the padding after a
+    /// body must be zeros up to the next 512-byte block, as a writer pads
+    /// it; a mismatch fails the
+    /// layer (the caller then writes it whole), and so does a record
+    /// whose offsets do not fit together or point past the tar's end.
+    ///
+    /// The run is read in pieces of at most [`CHUNK`] bytes, each read
+    /// once, whatever the size of its entries: an entry's sha256s are
+    /// taken across the pieces that hold it and checked where it ends.
+    /// Bytes of an entry still being checked may already be written; a
+    /// mismatch fails the layer all the same.
     pub fn copy_run(&mut self, prev: usize, len: usize) -> Result<(), Error> {
-        let Some(p) = &self.prev else {
-            return Err(Error::Mismatch(
-                "no previous layer to copy a run from".into(),
-            ));
-        };
-        let recs = p
-            .bodies
-            .entries
-            .get(prev..prev + len)
-            .ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
-        let end_of = |k: usize| {
-            p.bodies
-                .entries
-                .get(k + 1)
-                .map_or(p.bodies.end, |n| n.start)
-        };
-        let (lo, hi) = (recs.first().map_or(0, |r| r.start), end_of(prev + len - 1));
-        let shift = self.pos as i128 - lo as i128;
+        let Some(p) = &self.prev else { return Err(Error::Mismatch("no previous layer to copy a run from".into())) };
+        let stop = prev.checked_add(len).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
+        let recs = p.bodies.entries.get(prev..stop).ok_or_else(|| Error::Mismatch("a run past the previous layer's entries".into()))?;
+        let Some(first) = recs.first() else { return Ok(()) };
+        let end_of = |k: usize| p.bodies.entries.get(k + 1).map_or(p.bodies.end, |n| n.start);
+        // Each entry is a tar's: a header of whole blocks, then its body,
+        // then exactly the padding to the next block, and the next entry
+        // (or the end blocks) right after. So the run's entries follow one
+        // another, every offset is at least the run's start, nothing below
+        // is read or written out of place, and the padding, which no
+        // sha256 covers, is the length a writer gives it.
+        for (k, r) in (prev..stop).zip(recs) {
+            let e = end_of(k);
+            let fits = if r.has_body() {
+                let pad = (512 - r.size % 512) % 512;
+                r.start < r.body_at && (r.body_at - r.start) % 512 == 0 && r.body_at.checked_add(r.size).and_then(|b| b.checked_add(pad)) == Some(e)
+            } else {
+                r.start < e && (e - r.start) % 512 == 0
+            };
+            if !fits {
+                return Err(Error::Mismatch(format!("the previous layer's record of {} does not fit together", String::from_utf8_lossy(&r.path))));
+            }
+        }
+        let (lo, hi) = (first.start, end_of(stop - 1));
         let tar = p.tar;
+        // Inside the tar, checked before anything is read or written: a
+        // short tar would fail only after its first pieces were copied,
+        // and an offset past i64::MAX is a read the system refuses (an
+        // I/O error, where this is a mismatch).
+        if hi > tar.metadata()?.len() {
+            return Err(Error::Mismatch("the previous layer is shorter than its record".into()));
+        }
+        let base = self.pos;
+        // Where the run ends in the new tar: every offset of it, and the
+        // position after each piece, is at most this.
+        base.checked_add(hi - lo).ok_or_else(|| Error::Mismatch("a run past the largest offset".into()))?;
+        let mv = |x: u64| base + (x - lo);
         let mut out = Vec::with_capacity(len);
-        let mut at = lo;
         let mut buf = std::mem::take(&mut self.window);
+        // The window no longer holds what window_at says, however this
+        // ends.
+        self.window_at = 0;
+        let (mut head, mut body, mut zeros) = (Sha256::new(), Sha256::new(), true);
         let mut k = prev;
-        while at < hi {
-            let want = usize::try_from((hi - at).min(4 << 20)).unwrap_or(4 << 20);
-            buf.resize(want, 0);
-            read_full(tar, &mut buf, at)?;
-            // Entries wholly inside this chunk; the rest is read again
-            // with the next one.
-            let mut used = 0usize;
-            while k < prev + len {
+        let mut at = lo;
+        loop {
+            let n = usize::try_from((hi - at).min(CHUNK as u64)).unwrap_or(CHUNK);
+            sized(&mut buf, n);
+            read_full(tar, &mut buf, at).map_err(short_is_mismatch)?;
+            let to = at + n as u64;
+            // Each entry's header, body and padding as far as this piece
+            // holds them; an entry that ends in it is checked.
+            while k < stop {
                 let r = &p.bodies.entries[k];
                 let e = end_of(k);
-                if e > at + buf.len() as u64 {
+                let hend = if r.has_body() { r.body_at } else { e };
+                head.update(part(&buf, at, r.start, hend));
+                if r.has_body() {
+                    body.update(part(&buf, at, r.body_at, r.body_at + r.size));
+                    zeros &= part(&buf, at, r.body_at + r.size, e).iter().all(|&b| b == 0);
+                }
+                if e > to {
                     break;
                 }
-                let s = (r.start - at) as usize;
-                let hend = if r.has_body() { r.body_at } else { e };
-                let hb = &buf[s..(hend - at) as usize];
-                let body_ok = !r.has_body() || {
-                    let b0 = (r.body_at - at) as usize;
-                    Sha256::digest(&buf[b0..b0 + r.size as usize]).as_slice() == r.body
-                };
-                if Sha256::digest(hb).as_slice() != r.header || !body_ok {
-                    self.window = buf;
-                    return Err(Error::Mismatch(format!(
-                        "the previous layer's bytes for {} are not the ones recorded",
-                        String::from_utf8_lossy(&r.path)
-                    )));
+                let same = head.finalize_reset().as_slice() == r.header && (!r.has_body() || body.finalize_reset().as_slice() == r.body) && std::mem::replace(&mut zeros, true);
+                if !same {
+                    return Err(Error::Mismatch(format!("the previous layer's bytes for {} are not the ones recorded", String::from_utf8_lossy(&r.path))));
                 }
-                let mv = |x: u64| (x as i128 + shift) as u64;
-                out.push(EntryRec {
-                    start: mv(r.start),
-                    body_at: if r.has_body() { mv(r.body_at) } else { 0 },
-                    ..r.clone()
-                });
-                used = (e - at) as usize;
+                out.push(EntryRec { start: mv(r.start), body_at: if r.has_body() { mv(r.body_at) } else { 0 }, ..r.clone() });
                 k += 1;
             }
-            if used == 0 {
-                // One entry bigger than the chunk: read it whole.
-                let e = end_of(k);
-                buf.resize(
-                    usize::try_from(e - at)
-                        .map_err(|_| Error::Mismatch("an entry too big to hold".into()))?,
-                    0,
-                );
-                continue;
+            self.out.write_all(&buf)?;
+            self.pos += n as u64;
+            at = to;
+            if at >= hi {
+                break;
             }
-            self.out.write_all(&buf[..used])?;
-            self.pos += used as u64;
-            at += used as u64;
         }
-        // The window no longer holds what window_at says.
+        // The last piece ends where the last entry does.
+        debug_assert_eq!(k, stop);
         self.window = buf;
         self.window.clear();
-        self.window_at = 0;
         crate::timing::count("layer-runs", 1);
         self.stats.carried += len as u64;
         self.bodies.entries.extend(out);
@@ -533,6 +559,7 @@ impl<'a> Splicer<'a> {
             self.stats.held += 1;
         } else if self.copy_ahead(&sha, size)? {
             self.stats.read += 1;
+            self.stats.ahead += 1;
         } else {
             self.read_file(path, &sha, size)?;
             self.stats.read += 1;
@@ -557,6 +584,7 @@ impl<'a> Splicer<'a> {
             self.stats.held += 1;
         } else if self.copy_ahead(&sha, size)? {
             self.stats.read += 1;
+            self.stats.ahead += 1;
         } else {
             self.read_in_context(root, rel, &sha, size)?;
             self.stats.read += 1;
@@ -567,26 +595,50 @@ impl<'a> Splicer<'a> {
 
     /// Copies the body from the previous layer if it has these bytes;
     /// false if it has not (or what it has is not them: then the file is
-    /// read instead).
-    fn copy_previous(&mut self, sha: &[u8; 32], size: u64) -> io::Result<bool> {
-        let Some(prev) = &self.prev else {
-            return Ok(false);
-        };
-        let Some((off, n)) = prev.bodies.get(sha) else {
-            return Ok(false);
-        };
+    /// read instead). A body bigger than [`CHUNK`] is checked as it is
+    /// written, so bytes that are not these fail the layer with a
+    /// mismatch (the caller then writes it without the previous layer).
+    fn copy_previous(&mut self, sha: &[u8; 32], size: u64) -> Result<bool, Error> {
+        let Some(prev) = &self.prev else { return Ok(false) };
+        let Some((off, n)) = prev.bodies.get(sha) else { return Ok(false) };
         if n != size {
             return Ok(false);
         }
-        let Ok(len) = usize::try_from(size) else {
-            return Ok(false);
-        };
-        let held = off >= self.window_at && off + size <= self.window_at + self.window.len() as u64;
+        let Some(end) = off.checked_add(size) else { return Ok(false) };
+        if size > CHUNK as u64 {
+            // Too big to hold: copied in pieces in one pass, each hashed
+            // as it is written. Bytes that are not these are found only
+            // after some are written, so they fail the layer. A body past
+            // the tar's end is found first, and the file is read instead.
+            let tar = prev.tar;
+            if !tar.metadata().is_ok_and(|m| end <= m.len()) {
+                return Ok(false);
+            }
+            self.window.clear();
+            self.window_at = 0;
+            let mut h = Sha256::new();
+            let out = &mut self.out;
+            let copied = in_pieces(tar, &mut self.window, off, size, |b| {
+                h.update(b);
+                out.write_all(b)
+            });
+            self.window.clear();
+            copied?;
+            if h.finalize().as_slice() != sha {
+                return Err(Error::Mismatch("the previous layer's bytes for a body are not the ones recorded".into()));
+            }
+            self.note(*sha, size);
+            self.pos += size;
+            return Ok(true);
+        }
+        let len = size as usize;
+        let held = off >= self.window_at && end <= self.window_at.saturating_add(self.window.len() as u64);
         if !held {
-            self.window.resize(len.max(WINDOW), 0);
+            sized(&mut self.window, len.max(WINDOW));
             let mut got = 0;
             while got < self.window.len() {
-                match prev.tar.read_at(&mut self.window[got..], off + got as u64) {
+                let Some(pos) = off.checked_add(got as u64) else { break };
+                match prev.tar.read_at(&mut self.window[got..], pos) {
                     Ok(0) => break,
                     Ok(n) => got += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -710,10 +762,18 @@ pub fn write_entries(
     runs.sort_by_key(|r| r.new);
     // The context files this layer must read (not in the previous layer,
     // not held from the key's read), in the order they are written.
-    let in_run = |i: usize| runs.iter().any(|r| i >= r.new && i < r.new + r.len);
+    // One pass over the sorted runs, as over the entries: a run that ends
+    // before an entry ends before every later one.
+    let mut next_run = 0;
     let mut want = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if in_run(i) {
+        while runs
+            .get(next_run)
+            .is_some_and(|r| r.new.saturating_add(r.len) <= i)
+        {
+            next_run += 1;
+        }
+        if runs.get(next_run).is_some_and(|r| r.new <= i) {
             continue;
         }
         let item = match &e.kind {
@@ -785,7 +845,11 @@ fn write_in_order(
                         .is_some_and(|e| *rec.path == *e.path.as_bytes())
                 })
             };
-            if !same(r.new, r.prev) || !same(r.new + r.len - 1, r.prev + r.len - 1) {
+            let last = r
+                .len
+                .checked_sub(1)
+                .and_then(|k| Some((r.new.checked_add(k)?, r.prev.checked_add(k)?)));
+            if !same(r.new, r.prev) || !last.is_some_and(|(n, p)| same(n, p)) {
                 return Err(Error::Mismatch(
                     "a run that is not the previous layer's entries".into(),
                 ));
@@ -971,6 +1035,49 @@ fn read_full(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Passes `[off, off + n)` of `f` to `each` in pieces of at most
+/// [`CHUNK`] bytes, read into `buf`; the caller has checked that
+/// `off + n` does not overflow. A piece that cannot be read is a
+/// mismatch: the previous layer is not what its record says. What `each`
+/// fails with is passed on as it is.
+fn in_pieces(f: &File, buf: &mut Vec<u8>, off: u64, n: u64, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> Result<(), Error> {
+    let mut done = 0;
+    while done < n {
+        let k = usize::try_from((n - done).min(CHUNK as u64)).unwrap_or(CHUNK);
+        sized(buf, k);
+        read_full(f, buf, off + done).map_err(|e| Error::Mismatch(format!("the previous layer cannot be read: {e}")))?;
+        each(buf)?;
+        done += k as u64;
+    }
+    Ok(())
+}
+
+/// `buf` made `n` bytes long for the caller to fill whole (what it held
+/// is not kept). Storage that must grow is a fresh allocation, not a copy
+/// of bytes no one reads, at least doubled so that a run of growing reads
+/// allocates a few times only, and never past [`CHUNK`] unless `n` is:
+/// what the splicer holds of the previous tar stays within a piece.
+fn sized(buf: &mut Vec<u8>, n: usize) {
+    if n > buf.capacity() {
+        *buf = Vec::with_capacity(n.max(buf.capacity().saturating_mul(2).min(CHUNK)));
+    }
+    buf.resize(n, 0);
+}
+
+/// A previous layer shorter than its record is a mismatch (the caller
+/// writes the layer whole); other read errors are what they are.
+fn short_is_mismatch(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof { Error::Mismatch(e.to_string()) } else { e.into() }
+}
+
+/// The bytes `[lo, hi)` of a tar as far as `piece`, which holds the
+/// tar's bytes from `at`, has them (none when they are all outside it).
+fn part(piece: &[u8], at: u64, lo: u64, hi: u64) -> &[u8] {
+    let end = at + piece.len() as u64;
+    let (lo, hi) = (lo.clamp(at, end), hi.clamp(at, end));
+    if lo >= hi { &[] } else { &piece[(lo - at) as usize..(hi - at) as usize] }
+}
+
 fn sha_bytes(d: &Digest) -> Result<[u8; 32], Error> {
     let hex = d.hex();
     let mut out = [0u8; 32];
@@ -1061,6 +1168,342 @@ impl<W: Write> Write for Counted<'_, W> {
 mod tests {
     use super::*;
 
+    /// Runs `f` on a thread of its own and fails the test when it has not
+    /// finished within `secs`: a copy that loops fails, never hangs.
+    fn within(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("did not finish within {secs} s"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("failed (its panic is above)"),
+        }
+    }
+
+    /// `n` bytes made from `seed`.
+    fn bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// A header of `blocks` 512-byte blocks for `name` (the typeflag in
+    /// the last one, as in a tar): the splicer only hashes it.
+    fn head(name: &str, blocks: usize) -> Vec<u8> {
+        let mut h = vec![0u8; 512 * blocks];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[512 * (blocks - 1) + 156] = b'0';
+        h
+    }
+
+    /// A tar written through a splicer: each entry a header of so many
+    /// blocks, its body and padding. Its bytes and record.
+    fn tar_of(entries: &[(String, usize, Vec<u8>)]) -> (Vec<u8>, Bodies) {
+        let mut tar = Vec::new();
+        let mut s = Splicer::new(&mut tar, None);
+        for (name, blocks, body) in entries {
+            s.header(name.as_bytes(), &head(name, *blocks)).unwrap();
+            s.inline_body(body).unwrap();
+            s.raw(&[0u8; 512][..(512 - body.len() % 512) % 512]).unwrap();
+        }
+        s.end(&[0; 1024]).unwrap();
+        let (bodies, _) = s.finish().unwrap();
+        (tar, bodies)
+    }
+
+    /// `bytes` as an open file (already unlinked).
+    fn file_of(bytes: &[u8], tag: &str) -> File {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("kiri-splice-{tag}-{}-{n}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        let f = File::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        f
+    }
+
+    #[test]
+    fn a_big_body_from_the_previous_layer_is_held_a_piece_at_a_time() {
+        within(120, || {
+            let big = bytes(3 * CHUNK + 777, 1);
+            let (tar, bodies) = tar_of(&[("a".into(), 1, b"small".to_vec()), ("big".into(), 1, big.clone())]);
+            let f = file_of(&tar, "big-body");
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            s.header(b"big", &head("big", 1)).unwrap();
+            s.context_body(Path::new("/nowhere"), &Digest::of(&big), big.len() as u64).unwrap();
+            assert!(s.window.capacity() <= CHUNK, "{} bytes held", s.window.capacity());
+            let (_, st) = s.finish().unwrap();
+            assert_eq!((st.reused, st.read), (1, 0));
+            assert!(out[512..] == big[..]);
+        });
+    }
+
+    /// Entries around the piece's size, with headers of one to four
+    /// blocks, among small ones and empty ones.
+    fn around_the_piece() -> Vec<(String, usize, Vec<u8>)> {
+        let sizes = [10, CHUNK - 1, 0, CHUNK, 700, CHUNK + 1, CHUNK - 512, 5, CHUNK - 1024, 2 * CHUNK, 3 * CHUNK + 333, 1, 513];
+        sizes.iter().enumerate().map(|(i, &n)| (format!("e{i}"), 1 + i % 4, bytes(n, i as u64 + 10))).collect()
+    }
+
+    #[test]
+    fn a_run_from_any_entry_is_its_bytes_held_a_piece_at_a_time() {
+        within(300, || {
+            let entries = around_the_piece();
+            let (tar, bodies) = tar_of(&entries);
+            let f = file_of(&tar, "runs");
+            let n = entries.len();
+            // From each entry to the end, and the whole tar after bytes
+            // of the new layer's own: the pieces fall elsewhere each time.
+            for (from, before) in [(0, 0), (0, 512), (1, 0), (2, 1024), (3, 0), (5, 0), (6, 0), (7, 512), (9, 0), (10, 0), (12, 0)] {
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+                s.raw(&vec![0u8; before]).unwrap();
+                s.copy_run(from, n - from).unwrap();
+                assert!(s.window.capacity() <= CHUNK, "{} bytes held", s.window.capacity());
+                s.end(&[0; 1024]).unwrap();
+                let (got, st) = s.finish().unwrap();
+                assert_eq!(st.carried, (n - from) as u64);
+                let lo = bodies.entries[from].start as usize;
+                assert!(out[before..] == tar[lo..], "the run from entry {from} is not the tar's bytes");
+                for (g, w) in got.entries.iter().zip(&bodies.entries[from..]) {
+                    let mv = |x: u64| x - lo as u64 + before as u64;
+                    assert_eq!((g.start, g.body_at, g.size, g.header, g.body), (mv(w.start), mv(w.body_at), w.size, w.header, w.body));
+                }
+                assert_eq!(got.entries.len(), n - from);
+            }
+        });
+    }
+
+    #[test]
+    fn an_empty_run_writes_nothing() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, b"x".to_vec()), ("b".into(), 1, b"y".to_vec())]);
+            let f = file_of(&tar, "empty-run");
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            for prev in 0..=2 {
+                s.copy_run(prev, 0).unwrap();
+            }
+            assert!(s.copy_run(3, 0).is_err(), "past the entries");
+            let (got, st) = s.finish().unwrap();
+            assert_eq!((out.len(), got.entries.len(), st.carried), (0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn a_record_that_does_not_fit_together_fails_the_run() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, bytes(1000, 1)), ("b".into(), 2, bytes(CHUNK + 1, 2)), ("c".into(), 1, bytes(3, 3))]);
+            let f = file_of(&tar, "bad-record");
+            let bad: [&dyn Fn(&mut Bodies); 7] = [
+                // a body past its entry's end, or before its header
+                &|b| b.entries[1].size += 512,
+                &|b| b.entries[1].body_at = b.entries[1].start - 1,
+                &|b| b.entries[1].size = u64::MAX,
+                &|b| b.entries[1].body_at = u64::MAX - 1,
+                // entries out of order, or past the end blocks
+                &|b| b.entries[2].start = b.entries[1].start - 512,
+                &|b| b.end = b.entries[2].start - 1,
+                // a tar shorter than its record
+                &|b| {
+                    b.end += 1 << 30;
+                },
+            ];
+            for (i, spoil) in bad.iter().enumerate() {
+                let mut b = bodies.clone();
+                spoil(&mut b);
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &b }));
+                let r = s.copy_run(0, 3);
+                assert!(matches!(r, Err(Error::Mismatch(_))), "record {i}: {r:?}");
+            }
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            assert!(matches!(s.copy_run(1, usize::MAX), Err(Error::Mismatch(_))));
+            assert!(matches!(s.copy_run(usize::MAX, 2), Err(Error::Mismatch(_))));
+            s.copy_run(0, 3).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_record_whose_padding_is_not_the_tars_fails_the_run() {
+        within(60, || {
+            // A folder (no body), then files whose bodies need 24, 511 and
+            // 509 bytes of padding.
+            let mut tar = Vec::new();
+            let mut s = Splicer::new(&mut tar, None);
+            let mut h = head("d/", 1);
+            h[156] = b'5';
+            s.header(b"d/", &h).unwrap();
+            for (name, n) in [("a", 1000), ("b", CHUNK + 1), ("c", 3)] {
+                s.header(name.as_bytes(), &head(name, 1)).unwrap();
+                s.inline_body(&bytes(n, n as u64)).unwrap();
+                s.raw(&[0u8; 512][..(512 - n % 512) % 512]).unwrap();
+            }
+            s.end(&[0; 1024]).unwrap();
+            let (bodies, _) = s.finish().unwrap();
+            let f = file_of(&tar, "bad-padding");
+            // Each a run whose last padding is longer or shorter than the
+            // tar's: the bytes around it are zeros, so only its length
+            // tells. The last two end the run before an entry of the
+            // previous layer.
+            type Spoil = dyn Fn(&mut Bodies);
+            let bad: [(&Spoil, usize); 6] = [
+                (&|b| b.end -= 1, 4),
+                (&|b| b.end -= 509, 4),
+                (&|b| b.end += 512, 4),
+                (&|b| b.end += 1024, 4),
+                (&|b| b.entries[3].start -= 1, 3),
+                (&|b| b.entries[1].start += 512, 1),
+            ];
+            for (i, (spoil, len)) in bad.iter().enumerate() {
+                let mut b = bodies.clone();
+                spoil(&mut b);
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &b }));
+                let r = s.copy_run(0, *len);
+                assert!(matches!(r, Err(Error::Mismatch(_))), "record {i}: {r:?}");
+            }
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            s.copy_run(0, 4).unwrap();
+            s.end(&[0; 1024]).unwrap();
+            s.finish().unwrap();
+            assert!(out == tar);
+        });
+    }
+
+    #[test]
+    fn a_record_past_the_tars_end_fails_before_anything_is_written() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, bytes(1000, 1)), ("b".into(), 2, bytes(CHUNK + 1, 2)), ("c".into(), 1, bytes(3, 3))]);
+            // The record of a longer tar than the file: the first piece is
+            // there, the rest is not.
+            let short = file_of(&tar[..CHUNK + 100], "short");
+            // Offsets the system refuses to read at (past i64::MAX), laid
+            // out as a tar's.
+            let mut far = bodies.clone();
+            for e in &mut far.entries {
+                e.start += 1 << 63;
+                e.body_at += 1 << 63;
+            }
+            far.end += 1 << 63;
+            let whole = file_of(&tar, "whole");
+            for (what, f, b) in [("a short tar", &short, &bodies), ("offsets past i64::MAX", &whole, &far)] {
+                let mut out = Vec::new();
+                let mut s = Splicer::new(&mut out, Some(Previous { tar: f, bodies: b }));
+                let r = s.copy_run(0, 3);
+                assert!(matches!(r, Err(Error::Mismatch(_))), "{what}: {r:?}");
+                drop(s);
+                assert!(out.is_empty(), "{what}: {} bytes written", out.len());
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_that_would_pass_the_largest_offset_fails() {
+        within(60, || {
+            let (tar, bodies) = tar_of(&[("a".into(), 1, bytes(1000, 1)), ("b".into(), 1, bytes(3, 2))]);
+            let f = file_of(&tar, "largest");
+            let run = bodies.end - bodies.entries[0].start;
+            let mut out = Vec::new();
+            let mut s = Splicer::new(&mut out, Some(Previous { tar: &f, bodies: &bodies }));
+            // Every entry's new offsets fit; the run's end does not.
+            s.pos = u64::MAX - run + 1;
+            let r = s.copy_run(0, 2);
+            assert!(matches!(r, Err(Error::Mismatch(_))), "{r:?}");
+            assert_eq!(s.pos, u64::MAX - run + 1);
+            drop(s);
+            assert!(out.is_empty(), "{} bytes written", out.len());
+        });
+    }
+
+    #[test]
+    fn a_buffer_grows_by_doubling_but_never_past_a_piece() {
+        let mut v = Vec::new();
+        sized(&mut v, 1000);
+        v.clear();
+        sized(&mut v, 1500);
+        assert_eq!(v.len(), 1500);
+        assert!(v.capacity() >= 2000, "grown to {} for 1500 after 1000: not doubled", v.capacity());
+        for n in [10, WINDOW, 3 << 20, CHUNK - 1, 5, CHUNK] {
+            sized(&mut v, n);
+            assert_eq!(v.len(), n);
+            assert!(v.capacity() <= CHUNK, "{} bytes held for {n}", v.capacity());
+        }
+    }
+
+    #[test]
+    fn in_context_entries_between_runs_are_counted_as_read_ahead() {
+        let dir = std::env::temp_dir().join(format!("kiri-splice-inctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first_files: Vec<(String, usize, Vec<u8>)> = (0..40)
+            .map(|i| (format!("f{i:02}.txt"), 1, format!("before {i}\n").into_bytes()))
+            .collect();
+        let (prev_tar, prev_bodies) = tar_of(&first_files);
+        let prev_file = file_of(&prev_tar, "in-context-ahead");
+        let mut entries = Vec::new();
+        let mut runs = Vec::new();
+        let root = crate::context::Root::open(&dir, None, &[]).unwrap();
+        for (i, (name, _, before)) in first_files.iter().enumerate() {
+            let data = if i % 2 == 0 { format!("after {i}, edited\n").into_bytes() } else { before.clone() };
+            std::fs::write(dir.join(name), &data).unwrap();
+            if i % 2 == 1 {
+                runs.push(Run { new: i, prev: i, len: 1 });
+            }
+            entries.push(crate::ports::CopyEntry {
+                path: name.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+                kind: crate::ports::CopyKind::File(crate::ports::Content::InContext {
+                    root: root.clone(),
+                    rel: name.into(),
+                    sha256: Digest::of(&data),
+                }),
+                xattrs: Vec::new(),
+            });
+        }
+        let write_one = |out: &mut Splicer<'_>, e: &crate::ports::CopyEntry| -> Result<(), Error> {
+            let crate::ports::CopyKind::File(crate::ports::Content::InContext { root, rel, sha256 }) = &e.kind else {
+                unreachable!();
+            };
+            let size = out.known_size(sha256).unwrap();
+            out.header(e.path.as_bytes(), &head(&e.path, 1))?;
+            out.in_context_body(root, rel, sha256, size)?;
+            out.raw(&[0u8; 512][..((512 - size % 512) % 512) as usize])?;
+            Ok(())
+        };
+        let mut spliced = Vec::new();
+        let mut s = Splicer::new(&mut spliced, Some(Previous { tar: &prev_file, bodies: &prev_bodies }));
+        write_entries(&mut s, &entries, &runs, &mut |out, e| write_one(out, e)).unwrap();
+        s.end(&[0; 1024]).unwrap();
+        let (got_bodies, st) = s.finish().unwrap();
+
+        let mut full = Vec::new();
+        let mut fs = Splicer::new(&mut full, None);
+        write_entries(&mut fs, &entries, &[], &mut |out, e| write_one(out, e)).unwrap();
+        fs.end(&[0; 1024]).unwrap();
+        let (full_bodies, _) = fs.finish().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((st.read, st.ahead, st.carried), (20, 20, 20), "{st:?}");
+        assert_eq!(spliced, full);
+        assert_eq!(got_bodies, full_bodies);
+    }
+
     #[test]
     fn bodies_round_trip() {
         let mut b = Bodies::default();
@@ -1089,5 +1532,31 @@ mod tests {
         assert_eq!(b.get(&[1; 32]), Some((512, 3)));
         assert_eq!(b.len(), 1);
         assert_eq!(Bodies::decode(&out[..out.len() - 1]), None);
+    }
+
+    #[test]
+    fn bodies_decode_rejects_short_input_claiming_millions_of_entries() {
+        for claimed in [1u64, 1 << 24, u64::MAX] {
+            let mut crafted = Vec::with_capacity(52);
+            crafted.extend_from_slice(&claimed.to_le_bytes());
+            crafted.resize(52, 0);
+            assert_eq!(Bodies::decode(&crafted), None, "claimed {claimed}");
+        }
+        assert_eq!(Bodies::decode(&0u64.to_le_bytes()), None, "missing end offset");
+
+        let mut sink = Vec::new();
+        let mut s = Splicer::new(&mut sink, None);
+        let entries = [crate::ports::CopyEntry {
+            path: "a".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            xattrs: Vec::new(),
+            kind: crate::ports::CopyKind::Dir,
+        }];
+        let bad = [Run { prev: usize::MAX, new: 0, len: 2 }];
+        let err = write_entries(&mut s, &entries, &bad, &mut |_, _| Ok(())).unwrap_err();
+        assert!(matches!(err, Error::Mismatch(_)), "{err:?}");
     }
 }
