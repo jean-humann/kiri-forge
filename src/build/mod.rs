@@ -2029,6 +2029,9 @@ impl<'a> Driver<'a, '_> {
                         other => (other, None),
                     };
                     let (uid, gid, mode) = perms.unwrap_or((0, 0, 0o755));
+                    if perms.is_none() && !m.selector.is_empty() && m.selector != "/" {
+                        return Err(Stop::Unsupported("RUN --mount=type=cache,source=".into()));
+                    }
                     // Seeding from an empty tree is no seed.
                     let seed = match base {
                         plan::Source::Scratch => None,
