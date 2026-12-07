@@ -23,7 +23,8 @@ use kiri_forge::cache_export::{
 };
 use kiri_forge::convert::platform as conv_platform;
 use kiri_forge::isolate::{Planner, SERVE_ARG};
-use kiri_forge::ports::{Digest, ImageSource as _, LayerStore, Network, Platform, Ulimit};
+use kiri_forge::pod_runner::{InContainerStepRunner, harden_builder_process};
+use kiri_forge::ports::{Digest, ImageSource as _, LayerStore, Network, Platform, StepRunner, Ulimit};
 use kiri_forge::registry::{RegistryClient, RegistryConfig, RegistryRef, RegistrySource};
 use kiri_forge::rpc::{PROTOCOL_VERSION, b64};
 use kiri_forge::sandbox::SANDBOX_ARG;
@@ -96,6 +97,8 @@ Options:
       --registry-map src=dst     Rewrite base image pulls from source registry host to target mirror host[/prefix]
       --oci-dir string           Local OCI image layout directory for base images and/or output
       --standalone               Build in-process without delegating to /kiri/build
+      --in-container             Run RUN steps directly in the disposable pod rootfs without namespaces (requires KIRI_FORGE_IN_CONTAINER=1)
+      --remove-credentials-file  Load $DOCKER_CONFIG/config.json into memory, harden process dumpability, and delete the file before RUN steps
       --network string           Networking mode for RUN instructions (default, none, host)
       --shm-size bytes           Size of /dev/shm for RUN containers
       --ulimit list              Ulimit options (name=soft[:hard])
@@ -425,6 +428,8 @@ struct BuildCli {
     pull: bool,
     allow: Vec<String>,
     standalone: bool,
+    in_container: bool,
+    remove_credentials_file: bool,
     oci_dir: Option<PathBuf>,
     load: bool,
 }
@@ -504,6 +509,8 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         pull: false,
         allow: Vec::new(),
         standalone: false,
+        in_container: false,
+        remove_credentials_file: false,
         oci_dir: None,
         load: false,
     };
@@ -652,6 +659,11 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
             "-q" | "--quiet" => cli.quiet = true,
             "--load" => cli.load = true,
             "--standalone" => cli.standalone = true,
+            "--in-container" => {
+                cli.in_container = true;
+                cli.standalone = true;
+            }
+            "--remove-credentials-file" => cli.remove_credentials_file = true,
             "--oci-dir" => cli.oci_dir = Some(PathBuf::from(value)),
             other => return Err(format!("unknown flag {other}")),
         }
@@ -2139,6 +2151,22 @@ fn run_standalone_build(
     kiri_export: Option<KiriExport>,
 ) -> Result<(), i32> {
     let began = Instant::now();
+    // In --in-container mode, keep the builder's own scratch files (work dirs,
+    // stage views, registry/cache spools) out of the target root's /tmp so that
+    // wiping or snapshotting / never collides with builder state.
+    if cli.in_container
+        && std::env::var_os("TMPDIR")
+            .is_none_or(|v| v.is_empty() || Path::new(&v) == Path::new("/tmp"))
+        && let Ok(sp) = ensure_state_paths(None)
+    {
+        let pod_tmp = sp.root.join("tmp");
+        if fs::create_dir_all(&pod_tmp).is_ok() {
+            // SAFETY: single-threaded startup before any worker threads are spawned.
+            unsafe {
+                std::env::set_var("TMPDIR", &pod_tmp);
+            }
+        }
+    }
     let base_tmp = std::env::temp_dir()
         .canonicalize()
         .unwrap_or_else(|_| std::env::temp_dir());
@@ -2229,6 +2257,13 @@ fn run_standalone_build(
     }
     if cli.output_insecure {
         scope_output_insecure_hosts(&mut reg_cfg, &cli.push_targets, &cli.tags);
+    }
+    if cli.remove_credentials_file {
+        harden_builder_process();
+        if let Err(e) = reg_cfg.preload_and_remove_docker_config() {
+            eprintln!("ERROR: failed to preload and remove docker config: {e}");
+            return Err(1);
+        }
     }
     let reg_client = RegistryClient::new(reg_cfg);
     if let Some(KiriExport { sock: Some(sock), images }) = &kiri_export {
@@ -2463,16 +2498,38 @@ fn run_standalone_build(
         (abs_ctx, df_bytes, df_name)
     };
 
-    let runner = StandaloneStepRunner::new(
-        work.join("steps"),
-        Arc::clone(&store),
-        daemon_client.clone(),
-        host.clone(),
-    )
-    .with_macos_engine_fallback(true)
-    .with_shm_size(cli.shm_size)
-    .with_ssh_sockets(ssh_sockets)
-    .with_mounts_cache(state_paths.mounts_cache.clone());
+    let runner: Box<dyn StepRunner> = if cli.in_container {
+        let mut extra_protected = vec![abs_context.clone(), work.clone()];
+        if base_tmp != Path::new("/tmp") && base_tmp != Path::new("/") {
+            extra_protected.push(base_tmp.clone());
+        }
+        if let Some(p) = &cli.iidfile {
+            extra_protected.push(p.clone());
+        }
+        if let Some(p) = &cli.oci_dir {
+            extra_protected.push(p.clone());
+        }
+        match InContainerStepRunner::new(work.join("steps"), Arc::clone(&store), &extra_protected) {
+            Ok(r) => Box::new(r),
+            Err(e) => {
+                eprintln!("ERROR: failed to initialize --in-container runner: {e}");
+                return Err(1);
+            }
+        }
+    } else {
+        Box::new(
+            StandaloneStepRunner::new(
+                work.join("steps"),
+                Arc::clone(&store),
+                daemon_client.clone(),
+                host.clone(),
+            )
+            .with_macos_engine_fallback(true)
+            .with_shm_size(cli.shm_size)
+            .with_ssh_sockets(ssh_sockets)
+            .with_mounts_cache(state_paths.mounts_cache.clone()),
+        )
+    };
     let planner = Planner::this_binary().ok();
 
     let mut entitlements = BTreeSet::new();
@@ -2578,7 +2635,7 @@ fn run_standalone_build(
             &abs_context,
             &opts,
             build::Ports {
-                runner: &runner,
+                runner: &*runner,
                 store: &*active_store,
                 images: &images,
                 cache: &cache,
@@ -4373,6 +4430,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(forge_only_with_env(&mapped, false, false));
+
+        let in_pod = parse_build_cli(&["--in-container".into(), ".".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(choose_route(&in_pod, None, true).0, Route::Standalone);
         assert_eq!(
             mapped.registry_maps,
             vec![

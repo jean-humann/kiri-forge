@@ -32,6 +32,8 @@ pub mod fetch;
 pub mod held;
 pub mod isolate;
 pub mod layertar;
+#[cfg(feature = "bundled")]
+pub mod pod_runner;
 pub mod ports;
 mod private;
 #[cfg(feature = "bundled")]
