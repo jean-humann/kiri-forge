@@ -76,6 +76,7 @@ Options:
       --platform string          Set target platform(s) (e.g. linux/amd64,linux/arm64)
       --progress string          Progress output: auto (live view in a terminal, plain log otherwise), plain, tty, quiet
       --iidfile string           Write the built image ID to the file
+      --metadata-file string     Write build result metadata as JSON to the file
       --secret list              Secret to expose to the build (id=x,src=path or id=x,env=VAR)
       --ssh list                 SSH agent socket to expose (default|<id>[=<socket>])
       --build-context list       Additional build contexts (name=docker-image://ref, name=URL, name=path)
@@ -400,6 +401,7 @@ struct BuildCli {
     quiet: bool,
     progress: Progress,
     iidfile: Option<PathBuf>,
+    metadata_file: Option<PathBuf>,
     secrets: BTreeMap<String, Vec<u8>>,
     ssh: Vec<(String, Vec<PathBuf>)>,
     named_contexts: BTreeMap<String, NamedContext>,
@@ -433,6 +435,7 @@ fn takes_value(flag: &str) -> bool {
             | "--platform"
             | "--progress"
             | "--iidfile"
+            | "--metadata-file"
             | "--secret"
             | "--ssh"
             | "--build-context"
@@ -472,6 +475,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         quiet: false,
         progress: Progress::Auto,
         iidfile: None,
+        metadata_file: None,
         secrets: BTreeMap::new(),
         ssh: Vec::new(),
         named_contexts: BTreeMap::new(),
@@ -557,6 +561,7 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                 other => return Err(format!("unsupported --progress value {other:?}")),
             },
             "--iidfile" => cli.iidfile = Some(PathBuf::from(value)),
+            "--metadata-file" => cli.metadata_file = Some(PathBuf::from(value)),
             "--secret" => {
                 let (id, bytes) = parse_secret_spec(&value)?;
                 cli.secrets.insert(id, bytes);
@@ -1161,6 +1166,18 @@ fn run_engine_build(
         {
             eprintln!("ERROR: failed to write iidfile {}: {e}", f.display());
             return Err(1);
+        }
+        if let Some(f) = &cli.metadata_file {
+            let mut meta = Map::new();
+            meta.insert("containerimage.config.digest".into(), Value::String(id.to_owned()));
+            if !cli.tags.is_empty() {
+                meta.insert("image.name".into(), Value::String(cli.tags.join(",")));
+            }
+            let payload = serde_json::to_vec_pretty(&Value::Object(meta)).unwrap_or_default();
+            if let Err(e) = fs::write(f, payload) {
+                eprintln!("ERROR: failed to write metadata-file {}: {e}", f.display());
+                return Err(1);
+            }
         }
         if cli.quiet {
             println!("{id}");
@@ -1908,26 +1925,28 @@ fn run_standalone_build(
     };
 
     // Push to registry if `--push`, `-o type=registry`, or `-o type=image,push=true` was requested.
+    let mut pushed_digest: Option<Digest> = None;
+    let mut pushed_refs: Vec<String> = Vec::new();
     if cli.push {
-        let mut push_refs: Vec<String> = Vec::new();
         for r in cli.push_targets.iter().chain(cli.tags.iter()) {
-            if !push_refs.contains(r) {
-                push_refs.push(r.clone());
+            if !pushed_refs.contains(r) {
+                pushed_refs.push(r.clone());
             }
         }
         if let Some(backend) = registry_image_backend(&reg_client) {
             match backend.push_images(
                 &store,
                 &built_ids,
-                &push_refs,
+                &pushed_refs,
                 &per_platform_annotations,
             ) {
-                Ok(pushed_digest) => {
+                Ok(d) => {
                     if !cli.quiet {
-                        for r in &push_refs {
-                            eprintln!("pushed {r} ({pushed_digest})");
+                        for r in &pushed_refs {
+                            eprintln!("pushed {r} ({d})");
                         }
                     }
+                    pushed_digest = Some(d);
                 }
                 Err(e) => {
                     eprintln!("ERROR: failed to push image: {e}");
@@ -1937,16 +1956,17 @@ fn run_standalone_build(
         } else if multi_platform {
             eprintln!(
                 "ERROR: failed to push {}: multi-platform registry backend is not configured",
-                push_refs.join(", ")
+                pushed_refs.join(", ")
             );
             return Err(1);
         } else {
-            for target_ref in &push_refs {
+            for target_ref in &pushed_refs {
                 match reg_client.push_image(&store, &built_ids[0], target_ref) {
                     Ok(pushed) => {
                         if !cli.quiet {
                             eprintln!("pushed {} ({})", pushed.reference, pushed.manifest_digest);
                         }
+                        pushed_digest = Some(pushed.manifest_digest);
                     }
                     Err(e) => {
                         eprintln!("ERROR: failed to push {target_ref}: {e}");
@@ -2060,6 +2080,39 @@ fn run_standalone_build(
     {
         eprintln!("ERROR: failed to write iidfile {}: {e}", f.display());
         return Err(1);
+    }
+    if let Some(f) = &cli.metadata_file {
+        let mut meta = Map::new();
+        if !multi_platform {
+            meta.insert(
+                "containerimage.config.digest".into(),
+                Value::String(final_id.as_str().to_owned()),
+            );
+        }
+        if let Some(ref d) = pushed_digest {
+            meta.insert(
+                "containerimage.digest".into(),
+                Value::String(d.as_str().to_owned()),
+            );
+        } else if multi_platform {
+            meta.insert(
+                "containerimage.digest".into(),
+                Value::String(final_id.as_str().to_owned()),
+            );
+        }
+        let image_names: &[String] = if !pushed_refs.is_empty() {
+            &pushed_refs
+        } else {
+            &cli.tags
+        };
+        if !image_names.is_empty() {
+            meta.insert("image.name".into(), Value::String(image_names.join(",")));
+        }
+        let payload = serde_json::to_vec_pretty(&Value::Object(meta)).unwrap_or_default();
+        if let Err(e) = fs::write(f, payload) {
+            eprintln!("ERROR: failed to write metadata-file {}: {e}", f.display());
+            return Err(1);
+        }
     }
     if cli.quiet {
         println!("{final_id}");
