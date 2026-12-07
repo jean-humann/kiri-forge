@@ -91,6 +91,8 @@ Options:
                                    type=image[,name=<ref>][,push=true][,registry.insecure=true]
       --push                     Push built image(s) directly to OCI/Docker registry (shorthand for -o type=registry)
       --insecure-registry list   Allow plain HTTP / self-signed TLS for specified registry host
+      --registry-ca host=path    Trust PEM CA certificate(s) for specified registry host
+      --strict-tls               Require verified HTTPS for private and internal registries unless explicitly listed in --insecure-registry
       --oci-dir string           Local OCI image layout directory for base images and/or output
       --standalone               Build in-process without delegating to /kiri/build
       --network string           Networking mode for RUN instructions (default, none, host)
@@ -392,6 +394,8 @@ struct BuildCli {
     push_targets: Vec<String>,
     push: bool,
     insecure_registries: Vec<String>,
+    registry_cas: Vec<(String, PathBuf)>,
+    strict_tls: bool,
     output_insecure: bool,
     build_args: BTreeMap<String, String>,
     labels: BTreeMap<String, String>,
@@ -450,6 +454,7 @@ fn takes_value(flag: &str) -> bool {
             | "--allow"
             | "--oci-dir"
             | "--insecure-registry"
+            | "--registry-ca"
     )
 }
 
@@ -466,6 +471,8 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
         push_targets: Vec::new(),
         push: false,
         insecure_registries: Vec::new(),
+        registry_cas: Vec::new(),
+        strict_tls: false,
         output_insecure: false,
         build_args: BTreeMap::new(),
         labels: BTreeMap::new(),
@@ -589,6 +596,19 @@ fn parse_build_cli(args: &[String]) -> Result<Option<BuildCli>, String> {
                     cli.insecure_registries.push(h.to_owned());
                 }
             }
+            "--registry-ca" => {
+                let Some((host, path)) = value
+                    .split_once('=')
+                    .filter(|(h, p)| !h.trim().is_empty() && !p.trim().is_empty())
+                else {
+                    return Err(format!(
+                        "invalid --registry-ca {value:?} (expected <host>=<pem-path>)"
+                    ));
+                };
+                cli.registry_cas
+                    .push((host.trim().to_owned(), PathBuf::from(path.trim())));
+            }
+            "--strict-tls" => cli.strict_tls = true,
             "--network" => match value.as_str() {
                 "" | "default" => cli.network = Network::Default,
                 "none" => cli.network = Network::None,
@@ -1031,16 +1051,32 @@ fn build_route(standalone: bool, forge_only: bool, ssh: bool, linux: bool) -> Ro
     }
 }
 
+/// Whether `KIRI_FORGE_STRICT_TLS` is enabled in the environment.
+fn strict_tls_from_env() -> bool {
+    matches!(
+        std::env::var("KIRI_FORGE_STRICT_TLS").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
 /// Whether a build asks for something only Forge's store does: `--push`,
-/// `--output` other than the engine, `--oci-dir`, cache flags, several
+/// `--output` other than the engine, `--oci-dir`, `--registry-ca`,
+/// `--strict-tls` (or `KIRI_FORGE_STRICT_TLS`), cache flags, several
 /// platforms.
-fn forge_only(cli: &BuildCli) -> bool {
+fn forge_only_with_env(cli: &BuildCli, strict_tls_env: bool) -> bool {
     cli.push
         || cli.oci_dir.is_some()
+        || !cli.registry_cas.is_empty()
+        || cli.strict_tls
+        || strict_tls_env
         || !matches!(cli.output, OutputSpec::Engine)
         || !cli.cache_from.is_empty()
         || !cli.cache_to.is_empty()
         || cli.platforms.len() > 1
+}
+
+fn forge_only(cli: &BuildCli) -> bool {
+    forge_only_with_env(cli, strict_tls_from_env())
 }
 
 /// The route for `cli` on a system that is Linux when `linux` is set, and,
@@ -2139,8 +2175,17 @@ fn run_standalone_build(
     };
 
     let mut reg_cfg = RegistryConfig::from_env();
+    if cli.strict_tls {
+        reg_cfg.strict_tls = true;
+    }
     for h in &cli.insecure_registries {
         reg_cfg.add_insecure_host(h);
+    }
+    for (host, ca_path) in &cli.registry_cas {
+        if let Err(e) = reg_cfg.add_host_ca_pem_file(host, ca_path) {
+            eprintln!("ERROR: failed to load --registry-ca for {host}: {e}");
+            return Err(1);
+        }
     }
     if cli.output_insecure {
         scope_output_insecure_hosts(&mut reg_cfg, &cli.push_targets, &cli.tags);
@@ -4251,5 +4296,26 @@ mod tests {
         assert_eq!(cli.opts.keep_storage, Some(512 * 1024 * 1024));
         assert!(cli.json_out);
         assert_eq!(cli.state, Some(PathBuf::from("/tmp/kf-state")));
+    }
+
+    #[test]
+    fn registry_ca_and_strict_tls_select_standalone_mode() {
+        let plain = parse_build_cli(&[".".into()]).unwrap().unwrap();
+        assert!(!forge_only_with_env(&plain, false));
+        assert!(forge_only_with_env(&plain, true));
+
+        let with_ca = parse_build_cli(&[
+            "--registry-ca".into(),
+            "reg.internal:5000=/etc/ssl/ca.pem".into(),
+            ".".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(forge_only_with_env(&with_ca, false));
+
+        let with_strict = parse_build_cli(&["--strict-tls".into(), ".".into()])
+            .unwrap()
+            .unwrap();
+        assert!(forge_only_with_env(&with_strict, false));
     }
 }

@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -371,6 +372,9 @@ pub struct RegistryConfig {
     /// Allow plain-HTTP fallback / unverified TLS for any non-Hub registry on this client
     /// (for `-o type=registry,registry.insecure=true` or `--insecure-registry`).
     pub allow_insecure: bool,
+    /// Disable implicit plain-HTTP / unverified-TLS fallback on loopback, private IP,
+    /// and single-label internal hosts (`KIRI_FORGE_STRICT_TLS=1` or `--strict-tls`).
+    pub strict_tls: bool,
     /// Optional override for `$DOCKER_CONFIG` directory containing `config.json`.
     pub docker_config_dir: Option<PathBuf>,
     /// Disables external `docker-credential-*` helper binary execution while still allowing
@@ -378,6 +382,8 @@ pub struct RegistryConfig {
     pub disable_credential_helpers: bool,
     /// Additional root CA certificates trusted by this client (for testing or private PKI).
     pub extra_roots: Vec<CertificateDer<'static>>,
+    /// Per-registry custom root CA certificates keyed by canonical `host[:port]` or bare `host`.
+    pub host_roots: BTreeMap<String, Vec<CertificateDer<'static>>>,
 }
 
 impl RegistryConfig {
@@ -390,6 +396,12 @@ impl RegistryConfig {
             for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.add_insecure_host(item);
             }
+        }
+        if matches!(
+            std::env::var("KIRI_FORGE_STRICT_TLS").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        ) {
+            cfg.strict_tls = true;
         }
         cfg.add_daemon_json(Path::new("/etc/docker/daemon.json"));
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
@@ -433,6 +445,56 @@ impl RegistryConfig {
         }
     }
 
+    /// Adds PEM-encoded root CA certificate(s) scoped to `host` (`host[:port]` or bare `host`).
+    pub fn add_host_ca_pem_bytes(&mut self, host: &str, pem: &[u8]) -> Result<(), Error> {
+        let lower = host.trim().to_ascii_lowercase();
+        let bare = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .unwrap_or(&lower)
+            .trim_end_matches('/');
+        let canon = canonical_host(bare).ok_or_else(|| {
+            Error::Refused(format!("invalid registry host for custom CA: {host:?}"))
+        })?;
+        let mut certs = Vec::new();
+        for item in CertificateDer::pem_slice_iter(pem) {
+            let cert = item.map_err(|e| {
+                Error::Refused(format!("invalid PEM certificate for registry {canon}: {e}"))
+            })?;
+            certs.push(cert);
+        }
+        if certs.is_empty() {
+            return Err(Error::Refused(format!(
+                "no PEM certificates found for registry {canon}"
+            )));
+        }
+        self.host_roots.entry(canon).or_default().extend(certs);
+        Ok(())
+    }
+
+    /// Loads PEM-encoded root CA certificate(s) from `path`, scoped to `host`.
+    pub fn add_host_ca_pem_file(&mut self, host: &str, path: &Path) -> Result<(), Error> {
+        let pem = fs::read(path).map_err(|e| {
+            Error::Io(io::Error::new(
+                e.kind(),
+                format!("read custom CA {}: {e}", path.display()),
+            ))
+        })?;
+        self.add_host_ca_pem_bytes(host, &pem)
+    }
+
+    /// Whether a per-host custom CA is configured for `host` (matching `host:port` or bare `host`).
+    pub fn has_host_ca(&self, host: &str) -> bool {
+        let Some(canon) = canonical_host(host) else {
+            return false;
+        };
+        if self.host_roots.contains_key(&canon) {
+            return true;
+        }
+        let bare = host_without_port(&canon);
+        bare != canon && self.host_roots.contains_key(bare)
+    }
+
     /// Whether `host` may be contacted over unverified HTTPS or plain HTTP.
     pub fn is_insecure(&self, host: &str) -> bool {
         if is_docker_hub(host) {
@@ -441,9 +503,10 @@ impl RegistryConfig {
         let Some(canon) = canonical_host(host) else {
             return false;
         };
-        self.allow_insecure
-            || is_default_insecure_host(&canon)
-            || self.insecure_hosts.contains(&canon)
+        let default_insecure = !self.strict_tls
+            && !self.has_host_ca(&canon)
+            && is_default_insecure_host(&canon);
+        self.allow_insecure || default_insecure || self.insecure_hosts.contains(&canon)
     }
 }
 
@@ -2564,6 +2627,7 @@ pub struct PushedImage {
 pub struct RegistryClient {
     config: Arc<RegistryConfig>,
     verified_agent: ureq::Agent,
+    host_agents: Arc<HashMap<String, ureq::Agent>>,
     insecure_agent: ureq::Agent,
     creds_memo: Arc<Mutex<HashMap<String, Option<Credentials>>>>,
     helper_list_memo: Arc<HelperListMemo>,
@@ -2594,9 +2658,17 @@ impl RegistryClient {
             roots.extend(config.extra_roots.iter().cloned());
             make_agent(build_tls_config(&roots))
         };
+        let mut host_agents = HashMap::with_capacity(config.host_roots.len());
+        for (host, extra) in &config.host_roots {
+            let mut roots = trusted_roots().to_vec();
+            roots.extend(config.extra_roots.iter().cloned());
+            roots.extend(extra.iter().cloned());
+            host_agents.insert(host.clone(), make_agent(build_tls_config(&roots)));
+        }
         RegistryClient {
             config: Arc::new(config),
             verified_agent,
+            host_agents: Arc::new(host_agents),
             insecure_agent: shared_insecure_agent(),
             creds_memo: Arc::new(Mutex::new(HashMap::new())),
             helper_list_memo: Arc::new(Mutex::new(HashMap::new())),
@@ -2642,18 +2714,37 @@ impl RegistryClient {
         (canon, self.config.is_insecure(api_host))
     }
 
+    fn host_agent_for(&self, host: &str) -> Option<ureq::Agent> {
+        let canon = canonical_host(host)?;
+        if let Some(a) = self.host_agents.get(&canon) {
+            return Some(a.clone());
+        }
+        let bare = host_without_port(&canon);
+        if bare != canon
+            && let Some(a) = self.host_agents.get(bare)
+        {
+            return Some(a.clone());
+        }
+        None
+    }
+
     fn agent_for_url(&self, url: &str, owner_host: Option<&str>) -> ureq::Agent {
         if is_https(url)
             && let Some(h) = url_host(url)
-            && (self.config.is_insecure(&h)
+        {
+            if self.config.is_insecure(&h)
                 || owner_host.is_some_and(|o| {
                     self.config.is_insecure(o)
                         && !is_docker_hub(&h)
                         && ((is_loopback_host(o) && is_loopback_host(&h))
                             || canonical_host(o) == canonical_host(&h))
-                }))
-        {
-            return self.insecure_agent.clone();
+                })
+            {
+                return self.insecure_agent.clone();
+            }
+            if let Some(a) = self.host_agent_for(&h) {
+                return a;
+            }
         }
         self.verified_agent.clone()
     }
@@ -5896,5 +5987,160 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strict_tls_and_per_host_registry_ca_enforce_verified_https() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use rustls::{ServerConfig, ServerConnection, StreamOwned};
+        use std::net::TcpListener;
+
+        // 1. strict_tls disables default insecure fallback on private / loopback / short hosts,
+        //    while still allowing explicit --insecure-registry entries.
+        let mut strict = RegistryConfig {
+            strict_tls: true,
+            ..RegistryConfig::default()
+        };
+        assert!(!strict.is_insecure("127.0.0.1:5000"));
+        assert!(!strict.is_insecure("10.0.0.5:5000"));
+        assert!(!strict.is_insecure("docker-registry:5000"));
+        strict.add_insecure_host("docker-registry:5000");
+        assert!(strict.is_insecure("docker-registry:5000"));
+        assert!(!strict.is_insecure("10.0.0.5:5000"));
+
+        // 2. Invalid/empty PEM is rejected cleanly.
+        assert!(strict.add_host_ca_pem_bytes("registry.internal", b"not a pem").is_err());
+        assert!(strict.add_host_ca_pem_bytes("bad host!!", b"").is_err());
+
+        // 3. Spin up a local TLS server using a private CA and verify:
+        //    - strict_tls without CA fails TLS verification (no plain-HTTP fallback);
+        //    - host_roots scoped to this host succeeds with verified TLS (even when strict_tls=false);
+        //    - host_roots scoped to another host still fails TLS verification;
+        //    - fetch_url does NOT trust registry-scoped host_roots.
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBbzCCARagAwIBAgIUX7xDrrcp76QqVUoIebSTzMhlfXwwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKS2lyaVRlc3RDQTAgFw0yNjExMjkwMjUwMTFaGA8yMTI2MTEw
+NTAyNTAxMVowFTETMBEGA1UEAwwKS2lyaVRlc3RDQTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABHAuKoiimitun+dtY1EUpPWOZgxQTOvm5MuVTkqrwfesi3Z1xrIy
+TI/zTCXrHNDn7DZTnJCf8Vwm215ESHiWa8yjQjBAMA8GA1UdEwEB/wQFMAMBAf8w
+DgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQfupJbNx5X6EZrZSVSSYmq2uYMsDAK
+BggqhkjOPQQDAgNHADBEAiBINEasSv6RWC/a22EGP2ISjG3uUqUks/Qli/YYEgw9
+4QIgHUeJIGtZzuQt5y1a/20jTWVYuy+tt2BI2H4Hr4BKH6g=
+-----END CERTIFICATE-----";
+        const TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASSgAwIBAgIUJdPiAVouRe2uOyiWR59hXflutoowCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKS2lyaVRlc3RDQTAgFw0yNjExMjkwMjUwMTFaGA8yMTI2MTEw
+NTAyNTAxMVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAE0entuhMa6+gxcU4XclGMSFZtMzOb+smOg2DjMBDfCqOAVukCwTdN
+JCiEeYO6VDF+AOtDRUErPcnxNqutGoaphaNRME8wGgYDVR0RBBMwEYIJbG9jYWxo
+b3N0hwR/AAABMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM
+MAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0kAMEYCIQCk/dvLx+nKth54dv+vSql5
+HmGuQGTcGqVU9hAfDY93yQIhAOEe7EJiNW0K8MxLPgVwH4x77zHlTm+hm9P3amdH
+XVaA
+-----END CERTIFICATE-----";
+        const TEST_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg2GR3RJKDC3wgeCYA
+ciJJuMy9I9o2KrI62MCVwM8eL8yhRANCAATR6e26Exrr6DFxThdyUYxIVm0zM5v6
+yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
+-----END PRIVATE KEY-----";
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_cert = CertificateDer::from_pem_slice(TEST_CA_PEM.as_bytes()).unwrap();
+        let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_KEY_PEM.as_bytes()).unwrap();
+        let srv_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert, ca_cert], key)
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_port = format!("127.0.0.1:{}", addr.port());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Ok(conn) = ServerConnection::new(Arc::clone(&srv_cfg)) else {
+                            continue;
+                        };
+                        let mut tls = StreamOwned::new(conn, tcp);
+                        let mut buf = [0u8; 4096];
+                        if tls.read(&mut buf).is_ok() {
+                            let _ = tls.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                            let _ = tls.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Strict TLS without custom CA must fail TLS handshake.
+        let client_no_ca = RegistryClient::new(RegistryConfig {
+            strict_tls: true,
+            ..RegistryConfig::default()
+        });
+        assert_eq!(client_no_ca.base_url(&host_port), format!("https://{host_port}"));
+        let res_no_ca = client_no_ca
+            .agent_for_url(&format!("https://{host_port}/v2/"), Some(&host_port))
+            .get(&format!("https://{host_port}/v2/"))
+            .call();
+        assert!(res_no_ca.is_err(), "strict TLS without CA must reject untrusted cert");
+
+        // Adding per-host CA (even with strict_tls=false) disables default-insecure bypass
+        // and verifies TLS against the custom CA.
+        let mut ca_cfg = RegistryConfig::default();
+        ca_cfg
+            .add_host_ca_pem_bytes(&host_port, TEST_CA_PEM.as_bytes())
+            .unwrap();
+        assert!(!ca_cfg.is_insecure(&host_port));
+        let client_with_ca = RegistryClient::new(ca_cfg);
+        let ok = client_with_ca
+            .agent_for_url(&format!("https://{host_port}/v2/"), Some(&host_port))
+            .get(&format!("https://{host_port}/v2/"))
+            .call();
+        assert!(ok.is_ok(), "per-host CA must allow verified HTTPS: {ok:?}");
+
+        // Registry-scoped host CA must NOT leak to fetch_url (`ADD https://...`).
+        let mut sink = Vec::new();
+        assert!(
+            client_with_ca
+                .fetch_url(&format!("https://{host_port}/file"), &mut sink)
+                .is_err(),
+            "per-host registry CA must not be trusted by fetch_url"
+        );
+
+        // Bare-host CA (without port) also matches host:port.
+        let mut bare_ca_cfg = RegistryConfig {
+            strict_tls: true,
+            ..RegistryConfig::default()
+        };
+        bare_ca_cfg
+            .add_host_ca_pem_bytes("127.0.0.1", TEST_CA_PEM.as_bytes())
+            .unwrap();
+        let client_bare_ca = RegistryClient::new(bare_ca_cfg);
+        let ok_bare = client_bare_ca
+            .agent_for_url(&format!("https://{host_port}/v2/"), Some(&host_port))
+            .get(&format!("https://{host_port}/v2/"))
+            .call();
+        assert!(ok_bare.is_ok(), "bare-host CA must match host:port: {ok_bare:?}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }
