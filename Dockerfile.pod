@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Static musl container image for running Kiri Forge inside locked-down
+# Kubernetes build pods (Pod Security `baseline`, seccomp `RuntimeDefault`,
+# `allowPrivilegeEscalation: false`, no `CAP_SYS_ADMIN`).
+
+FROM rust:1-alpine AS builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY tests ./tests
+RUN HOST_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')" \
+    && cargo build --release --locked --target "${HOST_TARGET}" --bin kiri-forge \
+    && cp "target/${HOST_TARGET}/release/kiri-forge" /tmp/kiri-forge \
+    && strip /tmp/kiri-forge \
+    && ! ldd /tmp/kiri-forge 2>&1 | grep -q '=>'
+
+FROM alpine:3.21 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /kiri-forge/ssl/certs/ca-certificates.crt
+COPY --from=builder /tmp/kiri-forge /kiri-forge/kiri-forge
+ENV PATH="/kiri-forge:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    SSL_CERT_FILE="/kiri-forge/ssl/certs/ca-certificates.crt" \
+    KIRI_FORGE_STATE="/kiri-forge/state" \
+    TMPDIR="/kiri-forge/tmp" \
+    KIRI_FORGE_IN_CONTAINER="1"
+ENTRYPOINT ["/kiri-forge/kiri-forge"]

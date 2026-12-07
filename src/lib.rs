@@ -31,6 +31,7 @@ pub mod fetch;
 pub mod held;
 pub mod isolate;
 pub mod layertar;
+pub mod pod_runner;
 pub mod ports;
 mod private;
 pub mod registry;

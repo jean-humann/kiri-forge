@@ -373,6 +373,9 @@ pub struct RegistryConfig {
     pub allow_insecure: bool,
     /// Optional override for `$DOCKER_CONFIG` directory containing `config.json`.
     pub docker_config_dir: Option<PathBuf>,
+    /// Optional preloaded `config.json` JSON document kept in memory so an ephemeral
+    /// build pod can unlink credentials from disk before running untrusted `RUN` steps.
+    pub preloaded_docker_config: Option<Value>,
     /// Disables external `docker-credential-*` helper binary execution while still allowing
     /// inline `auths` entries when false is not appropriate.
     pub disable_credential_helpers: bool,
@@ -431,6 +434,44 @@ impl RegistryConfig {
         {
             self.insecure_hosts.insert(canon);
         }
+    }
+
+    /// Loads `$DOCKER_CONFIG/config.json` (or `docker_config_dir/config.json`) into
+    /// memory, zeroes and unlinks the on-disk file, and returns `Ok(true)` if a file
+    /// was removed.
+    pub fn preload_and_remove_docker_config(&mut self) -> Result<bool, Error> {
+        let Some(config_dir) = self
+            .docker_config_dir
+            .clone()
+            .or_else(default_docker_config_dir)
+        else {
+            return Ok(false);
+        };
+        let path = config_dir.join("config.json");
+        let raw = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let trimmed = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+        let parsed: Value = serde_json::from_slice(trimmed).map_err(|e| {
+            Error::Refused(format!("invalid docker config {}: {e}", path.display()))
+        })?;
+        self.preloaded_docker_config = Some(parsed);
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path) {
+            let zeros = vec![0u8; raw.len().min(64 << 10)];
+            let mut left = raw.len();
+            while left > 0 {
+                let chunk = left.min(zeros.len());
+                if f.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                left -= chunk;
+            }
+            let _ = f.sync_data();
+        }
+        fs::remove_file(&path)?;
+        Ok(true)
     }
 
     /// Whether `host` may be contacted over unverified HTTPS or plain HTTP.
@@ -1330,8 +1371,14 @@ fn is_safe_custom_header(name: &str, value: &str) -> bool {
     )
 }
 
-fn load_registry_http_headers(override_config_dir: Option<&Path>) -> Vec<(String, String)> {
-    let Some(cfg) = read_docker_config_json(override_config_dir) else {
+fn load_registry_http_headers(
+    override_config_dir: Option<&Path>,
+    preloaded: Option<&Value>,
+) -> Vec<(String, String)> {
+    let Some(cfg) = preloaded
+        .cloned()
+        .or_else(|| read_docker_config_json(override_config_dir))
+    else {
         return Vec::new();
     };
     let Some(map) = cfg
@@ -1352,11 +1399,14 @@ fn load_registry_http_headers(override_config_dir: Option<&Path>) -> Vec<(String
 fn load_registry_credentials_inner(
     registry: &str,
     override_config_dir: Option<&Path>,
+    preloaded: Option<&Value>,
     allow_helpers: bool,
     prefer_http: bool,
     list_memo: Option<&HelperListMemo>,
 ) -> Option<Credentials> {
-    let cfg = read_docker_config_json(override_config_dir)?;
+    let cfg = preloaded
+        .cloned()
+        .or_else(|| read_docker_config_json(override_config_dir))?;
     let want_key = server_auth_key(registry);
     let auth_raw_keys: Vec<&str> = cfg["auths"]
         .as_object()
@@ -1444,7 +1494,7 @@ pub fn load_registry_credentials(
     override_config_dir: Option<&Path>,
 ) -> Option<Credentials> {
     let prefer_http = !is_docker_hub(registry) && is_default_insecure_host(registry);
-    load_registry_credentials_inner(registry, override_config_dir, true, prefer_http, None)
+    load_registry_credentials_inner(registry, override_config_dir, None, true, prefer_http, None)
 }
 
 // ---- 5. WWW-Authenticate challenge parser & token cache ----
@@ -2615,8 +2665,12 @@ impl RegistryClient {
     }
 
     fn custom_http_headers(&self) -> &[(String, String)] {
-        self.http_headers
-            .get_or_init(|| load_registry_http_headers(self.config.docker_config_dir.as_deref()))
+        self.http_headers.get_or_init(|| {
+            load_registry_http_headers(
+                self.config.docker_config_dir.as_deref(),
+                self.config.preloaded_docker_config.as_ref(),
+            )
+        })
     }
 
     fn credentials_for(&self, registry: &str) -> Option<Credentials> {
@@ -2629,6 +2683,7 @@ impl RegistryClient {
         let loaded = load_registry_credentials_inner(
             registry,
             self.config.docker_config_dir.as_deref(),
+            self.config.preloaded_docker_config.as_ref(),
             !self.config.disable_credential_helpers,
             prefer_http,
             Some(&self.helper_list_memo),
@@ -5703,7 +5758,7 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
         assert!(reg_cfg.is_insecure("reg.corp.example:5000"));
         assert!(!reg_cfg.is_insecure("docker.io"));
 
-        let headers = load_registry_http_headers(Some(&root));
+        let headers = load_registry_http_headers(Some(&root), None);
         assert_eq!(
             headers,
             vec![("X-Custom-Client".to_owned(), "forge-test".to_owned())]
@@ -5853,5 +5908,51 @@ yY6DYOMwEN8Ko4BW6QLBN00kKIR5g7pUMX4A60NFQSs9yfE2q60ahqmF
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preload_and_remove_docker_config_unlinks_file_and_retains_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "kf-preload-auth-{}-{}",
+            std::process::id(),
+            crate::private::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        // Basic auth for user:secret => dXNlcjpzZWNyZXQ=
+        fs::write(
+            &cfg_path,
+            br#"{"auths":{"registry.example.test":{"auth":"dXNlcjpzZWNyZXQ="}},"HttpHeaders":{"X-Test":"ok"}}"#,
+        )
+        .unwrap();
+
+        let mut cfg = RegistryConfig {
+            docker_config_dir: Some(dir.clone()),
+            ..RegistryConfig::default()
+        };
+        let removed = cfg.preload_and_remove_docker_config().unwrap();
+        assert!(removed, "preload_and_remove_docker_config must report removal");
+        assert!(!cfg_path.exists(), "config.json must be removed from disk");
+        assert!(cfg.preloaded_docker_config.is_some());
+
+        let creds = load_registry_credentials_inner(
+            "registry.example.test",
+            cfg.docker_config_dir.as_deref(),
+            cfg.preloaded_docker_config.as_ref(),
+            true,
+            false,
+            None,
+        )
+        .expect("expected Basic credentials from memory");
+        assert_eq!(creds.username, "user");
+        assert_eq!(creds.password, "secret");
+        let headers = load_registry_http_headers(
+            cfg.docker_config_dir.as_deref(),
+            cfg.preloaded_docker_config.as_ref(),
+        );
+        assert_eq!(headers, vec![("X-Test".to_owned(), "ok".to_owned())]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
