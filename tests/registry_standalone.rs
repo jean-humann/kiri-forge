@@ -2235,3 +2235,136 @@ fn registry_tag_cache_hits_offline_invalidates_on_missing_layer_and_pull_flag_re
         "prune --all must clear registry tag cache"
     );
 }
+
+#[test]
+fn cli_metadata_file_reports_pushed_manifest_and_config_digests() {
+    let dir = TempDir::new("reg-meta");
+    let registry = MockRegistry::start(None);
+    let state = dir.path().join("state");
+    let ctx = dir.path().join("ctx");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(ctx.join("hello.txt"), b"hello metadata\n").unwrap();
+    fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY hello.txt /hello.txt\n",
+    )
+    .unwrap();
+
+    // 1. Local standalone build (no --push) writes config digest and image name.
+    let local_meta_path = dir.path().join("local.meta.json");
+    let local_iid_path = dir.path().join("local.iid");
+    let local_out = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "-t",
+            "local/test:1",
+            "--iidfile",
+            local_iid_path.to_str().unwrap(),
+            "--metadata-file",
+            local_meta_path.to_str().unwrap(),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        local_out.status.success(),
+        "local standalone build failed:\n{}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let local_iid = fs::read_to_string(&local_iid_path).unwrap().trim().to_owned();
+    let local_meta: Value = serde_json::from_slice(&fs::read(&local_meta_path).unwrap()).unwrap();
+    assert_eq!(local_meta["containerimage.config.digest"], local_iid);
+    assert!(local_meta.get("containerimage.digest").is_none());
+    assert_eq!(local_meta["image.name"], "local/test:1");
+
+    // 2. Single-platform --push writes both manifest digest and config digest to --metadata-file,
+    //    while --iidfile continues to write the image config digest.
+    let image_ref = format!("{}/org/demo:v1", registry.addr);
+    let iid_path = dir.path().join("single.iid");
+    let meta_path = dir.path().join("single.meta.json");
+    let out = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "-t",
+            &image_ref,
+            "--push",
+            "--iidfile",
+            iid_path.to_str().unwrap(),
+            "--metadata-file",
+            meta_path.to_str().unwrap(),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "single-platform push failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let config_digest = fs::read_to_string(&iid_path).unwrap().trim().to_owned();
+    let expected_manifest_digest = {
+        let st = registry.state.lock().unwrap();
+        let (_, bytes) = st
+            .manifests
+            .get(&("org/demo".into(), "v1".into()))
+            .expect("pushed manifest must exist in MockRegistry");
+        Digest::of(bytes).to_string()
+    };
+    assert_ne!(
+        config_digest, expected_manifest_digest,
+        "manifest digest must differ from config digest"
+    );
+
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["containerimage.digest"], expected_manifest_digest);
+    assert_eq!(meta["containerimage.config.digest"], config_digest);
+    assert_eq!(meta["image.name"], image_ref);
+
+    // 3. Multi-platform --push writes the pushed OCI index digest to --metadata-file.
+    let multi_ref = format!("{}/org/demo:multi", registry.addr);
+    let multi_meta_path = dir.path().join("multi.meta.json");
+    let multi_out = Command::new(bin())
+        .env("KIRI_FORGE_STATE", &state)
+        .env_remove("DOCKER_HOST")
+        .env_remove("KIRI_SOCKET")
+        .args([
+            "build",
+            "--standalone",
+            "--platform",
+            "linux/amd64,linux/arm64",
+            "-t",
+            &multi_ref,
+            "--push",
+            "--metadata-file",
+            multi_meta_path.to_str().unwrap(),
+            ctx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_out.status.success(),
+        "multi-platform push failed:\n{}",
+        String::from_utf8_lossy(&multi_out.stderr)
+    );
+    let expected_index_digest = {
+        let st = registry.state.lock().unwrap();
+        let (ct, bytes) = st
+            .manifests
+            .get(&("org/demo".into(), "multi".into()))
+            .expect("pushed multi-platform index must exist in MockRegistry");
+        assert_eq!(ct, OCI_INDEX);
+        Digest::of(bytes).to_string()
+    };
+    let multi_meta: Value = serde_json::from_slice(&fs::read(&multi_meta_path).unwrap()).unwrap();
+    assert_eq!(multi_meta["containerimage.digest"], expected_index_digest);
+    assert_eq!(multi_meta["image.name"], multi_ref);
+}
