@@ -199,8 +199,10 @@ sudo apparmor_parser -r /etc/apparmor.d/kiri-forge
 **More than one user in the image.** As an ordinary user, Forge maps a full
 range of 65,536 user ids when `newuidmap` and `newgidmap` are installed (the
 `uidmap` package) and your user has a range in `/etc/subuid` and
-`/etc/subgid`. Without them only root exists inside the build, and a step that
-switches to another user can fail.
+`/etc/subgid`. Several smaller ranges are joined, and 65,534 ids are enough:
+in a Kubernetes pod with `hostUsers: false`, a build user with uid 1000 can
+have `1:999` and `1001:64535`. Without them only root exists inside the build,
+and a step that switches to another user can fail.
 
 ## Build your first image
 
